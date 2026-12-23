@@ -12,18 +12,26 @@ model:
 solver:
   base_lr: 0.0001
   epochs: 5000
+  warmup_iters: 20000
+  type: AdamW
+  grad_l2_clip: 5.0
 train:
+  type: True
+  log_name: debug
   out_dir: train_output
   batch_size: 5
   gradient_accumulation_steps: 2
   checkpoint_interval_steps: 1000
   validate_epochs: 1
   seed: 1001
+  precision: bf16
 
 test:
+  type: False
   batch_size: 4
+  out_dir: test_output
   validation_batches: 4
-  validation_sampling_steps: 10
+  validation_sampling_steps: 28
 
 vae:
   config: vae/VAE_64x768.json
@@ -35,4 +43,4 @@ vae:
 
 data_loader:
   num_workers: 4
-  data_dir: /home/SupremeU/projects/math/formula_dataset
+  data_dir: /home/SupremeU/projects/Handwriting/math/formula_dataset

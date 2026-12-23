@@ -10,51 +10,15 @@ from torch.utils.data.distributed import DistributedSampler
 from data_loader.loader import LGDataset, lg_collate_fn, load_dataset_vocab
 from models.diffusion import Diffusion
 from models.unet import UNetModel
-from parse_config import cfg, cfg_from_file
+from parse_config import assert_and_infer_cfg, cfg, cfg_from_file
 from trainer.trainer import Trainer
 from utils.logger import create_logger, set_log
 from utils.util import fix_seed
 
 
-def make_loader(training, batch_size):
-    dataset = LGDataset(training=training)
-    sampler = DistributedSampler(dataset, shuffle=training)
-    loader = DataLoader(
-        dataset,
-        batch_size=batch_size,
-        sampler=sampler,
-        collate_fn=lg_collate_fn,
-        num_workers=cfg.data_loader.num_workers,
-        pin_memory=True,
-        persistent_workers=cfg.data_loader.num_workers > 0,
-    )
-    return loader, sampler
-
-
-def main(args):
-    cfg_from_file(args.cfg)
-    fix_seed(cfg.train.seed)
-
-    dist.init_process_group("nccl")
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    device = torch.device("cuda", local_rank)
-
-    logs = set_log(cfg.train.out_dir)
-    logger = create_logger(logs["log"])
+def build_model():
     vocab = load_dataset_vocab()
-
-    train_loader, train_sampler = make_loader(True, cfg.train.batch_size)
-    valid_loader, _ = make_loader(False, cfg.test.batch_size)
-    logger.info(
-        f"GPUs={dist.get_world_size()}, train={len(train_loader.dataset)}, "
-        f"validation={len(valid_loader.dataset)}, "
-        f"micro_batch={cfg.train.batch_size}, "
-        f"grad_accum={cfg.train.get('gradient_accumulation_steps', 1)}, "
-        "precision=bf16"
-    )
-
-    model = UNetModel(
+    return UNetModel(
         in_channels=cfg.model.in_channels,
         model_channels=cfg.model.model_channels,
         out_channels=cfg.model.out_channels,
@@ -63,32 +27,119 @@ def main(args):
         channel_mult=cfg.model.channel_mult,
         num_heads=cfg.model.num_heads,
         num_classes=len(vocab["object_idx_to_name"]),
-        gradient_checkpointing=cfg.model.get("gradient_checkpointing", False),
-    ).to(device)
-    model = DDP(model, device_ids=[local_rank])
+        gradient_checkpointing=cfg.model.gradient_checkpointing,
+    )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.solver.base_lr)
+
+def make_loader(training, batch_size):
+    dataset = LGDataset(training=training)
+    sampler = DistributedSampler(dataset, shuffle=training) if training else None
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        sampler=sampler,
+        drop_last=training,
+        collate_fn=lg_collate_fn,
+        num_workers=cfg.data_loader.num_workers,
+        pin_memory=True,
+        persistent_workers=cfg.data_loader.num_workers > 0,
+    )
+    return loader, sampler
+
+
+def load_training_state(checkpoint_path, model, optimizer, loader_length):
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    model.load_state_dict(checkpoint["model"], strict=True)
+    optimizer.load_state_dict(checkpoint["optimizer"])
+
+    if "batch_offset" in checkpoint:
+        epoch = checkpoint["epoch"]
+        batch_offset = checkpoint["batch_offset"]
+        if batch_offset >= loader_length:
+            epoch += 1
+            batch_offset = 0
+        return epoch, batch_offset, checkpoint["global_step"]
+
+    total_step = checkpoint.get("total_step", -1)
+    epoch = checkpoint.get("epoch", 0)
+    batch_offset = total_step % loader_length + 1
+    if batch_offset >= loader_length:
+        epoch += 1
+        batch_offset = 0
+    return epoch, batch_offset, total_step + 1
+
+
+def main(options):
+    cfg_from_file(options.cfg_file)
+    assert_and_infer_cfg()
+    fix_seed(cfg.train.seed)
+
+    dist.init_process_group(backend="nccl")
+    rank = dist.get_rank()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    device = torch.device("cuda", local_rank)
+
+    logs = [set_log(cfg.train.out_dir) if rank == 0 else None]
+    dist.broadcast_object_list(logs, src=0)
+    logs = logs[0]
+    logger = create_logger(logs["log"])
+
+    train_loader, train_sampler = make_loader(True, cfg.train.batch_size)
+    valid_loader = None
+    if rank == 0:
+        valid_loader, _ = make_loader(False, cfg.test.batch_size)
+
+    model = build_model().to(device)
+    optimizer = torch.optim.AdamW(
+        (parameter for parameter in model.parameters() if parameter.requires_grad),
+        lr=cfg.solver.base_lr,
+    )
+
     start_epoch = 0
-    start_batch = 0
+    batch_offset = 0
     global_step = 0
-    if args.resume:
-        checkpoint = torch.load(args.resume, map_location="cpu")
-        model.module.load_state_dict(checkpoint["model"])
-        optimizer.load_state_dict(checkpoint["optimizer"])
-        if "batch_offset" in checkpoint:
-            start_epoch = checkpoint["epoch"]
-            start_batch = checkpoint["batch_offset"]
-            global_step = checkpoint.get("global_step", 0)
-            if start_batch >= len(train_loader):
-                start_epoch += 1
-                start_batch = 0
-        else:
-            # Older checkpoints are only written at the end of an epoch.
-            start_epoch = checkpoint["epoch"] + 1
-        logger.info(
-            f"Resuming from {args.resume}: epoch={start_epoch + 1}, "
-            f"batch_offset={start_batch}, global_step={global_step}"
+    if options.resume:
+        start_epoch, batch_offset, global_step = load_training_state(
+            options.resume, model, optimizer, len(train_loader)
         )
+
+    model = DDP(
+        model,
+        device_ids=[local_rank],
+        output_device=local_rank,
+    )
+
+    world_size = dist.get_world_size()
+    effective_batch = (
+        cfg.train.batch_size
+        * world_size
+        * cfg.train.gradient_accumulation_steps
+    )
+    logger.info(
+        "GPUs=%d, train=%d, validation=%d, micro_batch=%d, grad_accum=%d, "
+        "effective_batch=%d, precision=%s",
+        world_size,
+        len(train_loader.dataset),
+        len(valid_loader.dataset) if valid_loader is not None else 0,
+        cfg.train.batch_size,
+        cfg.train.gradient_accumulation_steps,
+        effective_batch,
+        cfg.train.precision,
+    )
+    if options.resume:
+        logger.info(
+            "Resuming from %s: epoch=%d, batch_offset=%d, global_step=%d",
+            options.resume,
+            start_epoch + 1,
+            batch_offset,
+            global_step,
+        )
+    logger.info(
+        "Model parameters: %s",
+        f"{sum(parameter.numel() for parameter in model.parameters()):,}",
+    )
 
     trainer = Trainer(
         diffusion=Diffusion(device, noise_offset=cfg.model.noise_offset),
@@ -96,19 +147,22 @@ def main(args):
         optimizer=optimizer,
         train_loader=train_loader,
         valid_loader=valid_loader,
-        sampler=train_sampler,
+        train_sampler=train_sampler,
         logs=logs,
         logger=logger,
         device=device,
         start_epoch=start_epoch,
-        start_batch=start_batch,
+        batch_offset=batch_offset,
         global_step=global_step,
     )
-    trainer.train()
+    try:
+        trainer.train()
+    finally:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cfg", default="configs/IAM64_scratch.yml")
+    parser.add_argument("--cfg", dest="cfg_file", default="configs/IAM64_scratch.yml")
     parser.add_argument("--resume", default="")
     main(parser.parse_args())
