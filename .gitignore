@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Model checkpoints and training output
+*.pt
+*.pth
+*.ckpt
+checkpoints/
+train_output/
+test_output/
+logs/
+runs/
+
+# Offline project outputs
+offline/style_output/
+offline/vae_output/
+
+# Local datasets and third-party references
+math/formula_dataset/

@@ -1,0 +1,478 @@
+import random
+from torch.utils.data import Dataset
+import os
+import torch
+import numpy as np
+import pickle
+from torchvision import transforms
+from utils.util import corrds2xys
+import glob
+from PIL import Image
+from torch.nn.utils.rnn import pad_sequence
+import json
+from parse_config import cfg
+from pathlib import Path
+
+transform_data = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize(mean = (0.5), std = (0.5))
+])
+class ScriptDataset(Dataset):
+    def __init__(self, training=True):
+        self.training = training
+        self.num_sample = cfg.data_loader.num_samples * (2 if training else 1)
+        self.pkl_path = Path(cfg.data_loader.data_dir)
+        split = "train" if training else "test"
+        self.traj_path = self.pkl_path / f"{split}_traj"
+        self.img_path = self.pkl_path / f"{split}_img"
+
+        with (self.pkl_path / "character.pkl").open("rb") as file:
+            self.all_character = pickle.load(file)
+        self.character_set = set(self.all_character)
+        self.character_to_id = {
+            character: index for index, character in enumerate(self.all_character)
+        }
+
+        with (self.pkl_path / "component.json").open(encoding="utf-8") as file:
+            self.components = json.load(file)
+        with (self.pkl_path / "component_to_chars.json").open(
+            encoding="utf-8"
+        ) as file:
+            self.component_to_chars = json.load(file)
+
+        self.all_img_path = {
+            path.stem: path for path in self.img_path.glob("*.pkl")
+        }
+        numeric_writer_ids = {
+            int(writer) for writer in self.all_img_path if writer.isdigit()
+        }
+        next_writer_id = max(numeric_writer_ids, default=-1) + 1
+        self.writer_ids = {}
+        for writer in sorted(self.all_img_path):
+            if writer.isdigit():
+                self.writer_ids[writer] = int(writer)
+            else:
+                self.writer_ids[writer] = next_writer_id
+                next_writer_id += 1
+
+        self.traj_list = []
+        for path in self.traj_path.glob("*.pkl"):
+            with path.open("rb") as file:
+                trajectories = pickle.load(file)
+            self.traj_list.extend(
+                (path.stem, character, trajectory)
+                for character, trajectory in trajectories.items()
+            )
+
+        random.shuffle(self.traj_list)
+
+    def __getitem__(self, index):
+        writer, char, traj = self.traj_list[index]
+        traj = traj.copy()
+        traj[1:, :2] -= traj[:-1, :2]
+        components = self.components.get(char, ())
+        component_samples = [
+            self.component_to_chars[component]
+            for component in components
+            if component in self.component_to_chars
+        ]
+        samples_per_component = self.num_sample // max(
+            len(component_samples), 1
+        )
+        selected = set()
+        for samples in component_samples:
+            selected.update(
+                random.sample(
+                    samples, min(samples_per_component, len(samples))
+                )
+            )
+
+        with self.all_img_path[writer].open("rb") as file:
+            writer_imgs = pickle.load(file)
+
+        selected = {
+            character
+            for character in selected
+            if character in writer_imgs
+            and character != char
+            and character in self.character_set
+        }
+        available = list(
+            (set(writer_imgs) & self.character_set) - selected - {char}
+        )
+        selected.update(
+            random.sample(available, self.num_sample - len(selected))
+        )
+        style_chars = list(selected)
+        style_imgs = np.stack(
+            [writer_imgs[character] for character in style_chars]
+        ).astype(np.float32)
+        style_imgs = torch.from_numpy(style_imgs[:, None] / 255.0)
+
+        return {
+            "traj": torch.from_numpy(traj[1:]).float(),
+            "char_id": torch.tensor(
+                self.character_to_id[char], dtype=torch.long
+            ),
+            "writer_id": torch.tensor(
+                self.writer_ids[writer], dtype=torch.long
+            ),
+            "style_imgs": style_imgs,
+            "style_char": style_chars,
+            "char": char,
+        }
+
+    def __len__(self):
+        return len(self.traj_list)
+
+    def collate_fn(self, batch):
+        trajectories = [item["traj"] for item in batch]
+        lengths = torch.tensor(
+            [trajectory.shape[0] for trajectory in trajectories],
+            dtype=torch.long,
+        )
+        padded = pad_sequence(trajectories, batch_first=True)
+        for index, length in enumerate(lengths):
+            padded[index, length:, -1] = 1
+        return {
+            "traj": padded,
+            "traj_len": lengths,
+            "char_id": torch.stack([item["char_id"] for item in batch]),
+            "writer_id": torch.stack(
+                [item["writer_id"] for item in batch]
+            ),
+            "style_imgs": torch.stack(
+                [item["style_imgs"] for item in batch]
+            ),
+            "char": [item["char"] for item in batch],
+            "style_char": [item["style_char"] for item in batch],
+        }
+
+
+class EnglishDataset(Dataset):
+    def __init__(self, data_dir='/data/wjp/BRUSH', training=True, num_sample=10):
+        self.training = training
+        self.num_sample = num_sample
+
+        self.traj_path = os.path.join(data_dir, 'traj')
+        self.img_path = os.path.join(data_dir, 'img_cropped')
+
+        all_files_traj = sorted([f[:-4] for f in os.listdir(self.traj_path) if f.endswith('.pkl')])
+        all_files_img = sorted([f for f in os.listdir(self.img_path)])
+
+        if training:
+            self.sample_traj = all_files_traj[:168]
+            self.sample_img = all_files_img[:168]
+        else:
+            self.sample_traj = all_files_traj[168:]
+            self.sample_img = all_files_img[168:]
+
+        self.all_traj = []
+        for x in self.sample_traj:
+            path = os.path.join(self.traj_path, x + '.pkl') 
+            with open(path, 'rb') as f:
+                data = pickle.load(f)
+                for d in data:
+                    label = list(d.keys())[0]
+                    traj = data[label]
+                    writer = int(x)
+                    self.all_traj.append((label,traj,writer))
+
+        random.shuffle(self.all_traj)
+
+    def __getitem__(self, index):
+        label, traj, writer = self.all_traj[index]
+        traj[1:, :2] -= traj[:-1, :2]
+        
+        transform = transforms.ToTensor()  
+
+        writer_dir = os.path.join(self.img_path, writer)
+        all_imgs = [f for f in os.listdir(writer_dir) if f.endswith('.png')]
+        selected = random.sample(all_imgs, self.num_sample)
+
+        tensors = []
+        for img_name in selected:
+            img_path = os.path.join(writer_dir, img_name)
+            img = Image.open(img_path)
+            img_t = transform(img)  # [C, H, W]
+            tensors.append(img_t)
+
+        img_tensor = torch.stack(tensors, dim=0)
+
+        _, C, H, W = img_tensor.shape
+        crop_w = 128
+        crop_h = 128
+        left = random.randint(0, W - crop_w)
+        top = 0
+        cropped_tensor = img_tensor[:, :, top:top+crop_h, left:left+crop_w]  
+
+        return {
+            'traj': torch.tensor(traj[1:], dtype=torch.float),
+            'char_id': label,
+            'writer_id': torch.tensor(int(writer), dtype=torch.long),
+            'style_imgs': torch.tensor(cropped_tensor, dtype=torch.float)
+        }
+
+    def __len__(self):
+        return len(self.all_traj)
+
+    def collate_fn_(self, batch):
+        traj = [b['traj'] for b in batch]
+        traj_len = torch.tensor([c.shape[0] for c in traj], dtype=torch.long)
+        padded_traj = pad_sequence(traj , batch_first=True)
+        for i, length in enumerate(traj_len):
+            padded_traj[i, length:, -1] = 1
+
+        label = [b['label'] for b in batch]
+        writer_id = torch.stack([b['writer_id'] for b in batch])
+        style_imgs = torch.stack([b['style_imgs'] for b in batch])    
+
+        return {
+            'traj': padded_traj,          
+            'traj_len': traj_len,         
+            'writer_id': writer_id,        
+            'style_imgs': style_imgs,                    
+            'char': label
+        }
+
+
+"""
+ loading generated online characters for evaluating the generation quality
+"""
+class Online_Dataset(Dataset):
+    def __init__(self, data_path):
+        import lmdb
+
+        lmdb_path = os.path.join(data_path, 'test')
+        print("loading characters from", lmdb_path)
+        if not os.path.exists(lmdb_path):
+            raise IOError("input the correct lmdb path")
+
+        self.char_dict = pickle.load(open(os.path.join(data_path, 'character_dict.pkl'), 'rb'))
+        self.lmdb = lmdb.open(lmdb_path, max_readers=8, readonly=True, lock=False, readahead=False, meminit=False)
+
+        with self.lmdb.begin(write=False) as txn:
+            self.num_sample = int(txn.get('num_sample'.encode('utf-8')).decode())
+            self.indexes = list(range(0, self.num_sample))
+
+    def __getitem__(self, index):
+        with self.lmdb.begin(write=False) as txn:
+            data = pickle.loads(txn.get(str(index).encode('utf-8')))
+            character_id, coords, writer_id, coords_gt = data['character_id'], \
+                data['coordinates'], data['writer_id'], data['coords_gt']
+        try:
+            coords, coords_gt = corrds2xys(coords), corrds2xys(coords_gt)
+        except:
+            print('Error in character format conversion')
+            return self[index+1]
+        return {'coords': torch.Tensor(coords),
+                'character_id': torch.Tensor([character_id]),
+                'writer_id': torch.Tensor([writer_id]),
+                'coords_gt': torch.Tensor(coords_gt)}
+
+    def __len__(self):
+        return len(self.indexes)
+
+    def collate_fn_(self, batch_data):
+        bs = len(batch_data)
+        max_len = max([s['coords'].shape[0] for s in batch_data])
+        max_len_gt = max([h['coords_gt'].shape[0] for h in batch_data])
+        output = {'coords': torch.zeros((bs, max_len, 5)),  # preds -> (x,y,state) 
+                  'coords_gt':torch.zeros((bs, max_len_gt, 5)), # gt -> (x,y,state) 
+                  'coords_len': torch.zeros((bs, )),
+                  'len_gt': torch.zeros((bs, )),
+                  'character_id': torch.zeros((bs,)),
+                  'writer_id': torch.zeros((bs,))}
+
+        for i in range(bs):
+            s = batch_data[i]['coords'].shape[0]
+            output['coords'][i, :s] = batch_data[i]['coords']
+            h =  batch_data[i]['coords_gt'].shape[0]
+            output['coords_gt'][i, :h] = batch_data[i]['coords_gt']
+            output['coords_len'][i], output['len_gt'][i] = s, h
+            output['character_id'][i] = batch_data[i]['character_id']
+            output['writer_id'][i] = batch_data[i]['writer_id']
+        return output
+    
+
+class UserDataset(Dataset):
+    def __init__(self, root='data', dataset='CHINESE', style_path='style_samples'):
+        data_path = os.path.join(root, script[dataset][0])
+        self.content = pickle.load(open(os.path.join(data_path, script[dataset][1]), 'rb')) #content samples
+        self.char_dict = pickle.load(open(os.path.join(data_path, 'character_dict.pkl'), 'rb'))
+        self.style_path = glob.glob(style_path+'/*.[jp][pn]g')
+
+    def __len__(self):
+        return len(self.char_dict)
+    
+    def __getitem__(self, index):
+        import cv2
+
+        char = self.char_dict[index] # content samples
+        char_img = self.content[char] 
+        char_img = char_img/255. # Normalize pixel values between 0.0 and 1.0
+        img_list = []
+        for idx in range(len(self.style_path)):
+            style_img = cv2.imread(self.style_path[idx], flags=0)
+            style_img = cv2.resize(style_img, (64, 64))
+            style_img = style_img/255.
+            img_list.append(style_img)
+        img_list = np.expand_dims(np.array(img_list), 1)
+        
+        return {'char_img': torch.Tensor(char_img).unsqueeze(0),
+                'img_list': torch.Tensor(img_list),
+                'char': char}
+
+"""
+ loading generated offline characters for calculating the Style Score
+ takes 15 characters belonging to the same person as one input set
+"""
+class test_offline_Style_Dataset(Dataset):
+    def __init__(self, root=None, is_train=True, num_img=15):
+        self.is_train = is_train
+        self.train_path = {}
+        self.test_path = {}
+        self.all_len = 0
+        self.num_img = num_img
+        if os.path.exists(os.path.join(root, 'writer_dict.pkl')):
+            self.writer_dict = pickle.load(open(os.path.join(root, 'writer_dict.pkl'), 'rb'))
+        else:
+            self.writer_dict = [i for i in range(60)]
+        all_jpg = glob.glob(os.path.join(root,'sample/*.png'))
+        all_jpg = sorted(all_jpg)
+        self.all_len = len(all_jpg)
+        for path in all_jpg:
+            pot = os.path.basename(path).split('_')[0]
+            if pot in self.test_path:
+                self.test_path[pot].append(path)
+            else:
+                self.test_path[pot] = []
+
+        if self.is_train:
+            data_path = self.train_path
+        else:
+            data_path = self.test_path
+        self.indexs = data_path
+        assert len(self.indexs) > 0, "input valid dataset!"
+        print("loading %d datasets" % (len(self.indexs)))
+        self.num_class = len(self.writer_dict)
+
+    def __getitem__(self, index):
+        num_random = self.num_img
+        img_list = []
+        label_list = []
+        pot_name = random.choice(list(self.indexs.keys()))
+        tmp_path = self.indexs[pot_name]
+        random_indexs = random.sample(tmp_path,num_random)
+        for path in random_indexs:
+            img = Image.open(path).convert('L')
+            data = transform_data(img)
+            img_list.append(data)
+        label = int(pot_name)
+        img_list = torch.cat(img_list,0)
+        if num_random==1:
+            char = os.path.basename(path).split('_')[1]
+            return img_list, label, char
+        return img_list, label
+
+    def __len__(self):
+        return self.all_len
+
+"""
+ loading generated online characters for calculating the Content Score
+"""
+class Online_Gen_Dataset(Dataset):
+    def __init__(self, data_path='lmdb', is_train=True):
+        import lmdb
+
+        self.is_train = is_train
+        if is_train:
+            lmdb_path = os.path.join(data_path, 'train')
+        else:
+            lmdb_path = os.path.join(data_path, 'test')
+        if not os.path.exists(lmdb_path):
+            print("input the correct lmdb path")
+            raise NotImplementedError
+        
+        self.char_dict = pickle.load(open(os.path.join(data_path, 'character_dict.pkl'), 'rb'))
+        self.lmdb = lmdb.open(lmdb_path, max_readers=8, readonly=True, lock=False, readahead=False, meminit=False)
+        self.max_len = -1 
+        self.alphabet = '' 
+        self.cat_xy_grid = True
+
+        with self.lmdb.begin(write=False) as txn:
+            self.num_sample = int(txn.get('num_sample'.encode('utf-8')).decode())
+            if len(self.alphabet) <= 0:
+                self.indexes = list(range(0, self.num_sample))
+            else:
+                print('filter data out of alphabet')
+                self.indexes = []
+                for i in range(self.num_sample):
+                    data_id = str(i).encode('utf-8')
+                    data_byte = txn.get(data_id)
+                    character_id = pickle.loads(data_byte)['character_id']
+                    tag_char = self.char_dict[character_id]
+                    if tag_char in self.alphabet:
+                        self.indexes.append(i)
+
+    def __getitem__(self, index):
+        if self.is_train:
+            index = index % (len(self))
+        index = self.indexes[index]
+
+        with self.lmdb.begin(write=False) as txn:
+            data = pickle.loads(txn.get(str(index).encode('utf-8')))
+            character_id, coords, writer_id = data['character_id'], data['coordinates'], data['writer_id']
+        if self.is_train and self.max_len > 0:
+            l_seq = sum([len(l)//2 for l in coords])
+            if l_seq > self.max_len:
+                print('skip {},{}'.format(index, self.char_dict[character_id]))
+                return self[index+1] 
+        try:
+            coords = corrds2xys(coords) 
+        except:
+            print('error')
+            return self[index+1]
+
+        if coords is None:
+            return self[index+1]
+        else:
+            pass
+        return {'coords': torch.Tensor(coords),
+                'character_id': torch.Tensor([character_id]),
+                'writer_id': torch.Tensor([writer_id])}
+
+    def __len__(self):
+        return len(self.indexes)
+
+    def collate_fn_(self, batch_data):
+        bs = len(batch_data)
+        max_len = max([s['coords'].shape[0] for s in batch_data])
+        output = {'coords': torch.zeros((bs, max_len, 5)),
+                  'coords_len': torch.zeros((bs, )),
+                  'character_id': torch.zeros((bs,)),
+                  'writer_id': torch.zeros((bs,))}
+       
+        for i in range(bs):
+            s = batch_data[i]['coords'].shape[0]
+            output['coords'][i, :s] = batch_data[i]['coords']
+            output['coords_len'][i] = s
+            output['character_id'][i] = batch_data[i]['character_id']
+            output['writer_id'][i] = batch_data[i]['writer_id']
+
+        return output
+    
+
+if __name__ == "__main__":
+    dataset = ScriptDataset()
+
+    data_loader = torch.utils.data.DataLoader(dataset, batch_size=64, collate_fn=dataset.collate_fn_)
+
+    for batch in data_loader:
+        print(batch['coords'].shape)
+        print(batch['img_list'].shape)
+        print(batch['img_label'].shape)
+        print(batch['writer_id'].shape)
+        print(batch['character_id'].shape)
+        print(batch['char_img'].shape)
+        break

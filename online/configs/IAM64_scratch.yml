@@ -1,0 +1,33 @@
+model:
+  device: cuda
+  resolution: 64
+
+solver:
+  base_lr: 0.0001
+  epochs: 100
+  warmup_iters: 20000
+  type: AdamW
+  grad_l2_clip: 5.0
+
+train:
+  type: True
+  log_name: debug
+  out_dir: train_output
+  batch_size: 64
+  validate_epochs: 1
+  seed: 1001
+  gradient_accumulation_steps: 1
+  checkpoint_interval_steps: 10000
+  precision: bf16
+
+test:
+  type: False
+  batch_size: 8
+  out_dir: test_output
+  validation_batches: 1
+  max_len: 400
+
+data_loader:
+  num_samples: 5
+  num_workers: 8
+  data_dir: /data/wjp/Handwriting/HAUCH/online/online_data

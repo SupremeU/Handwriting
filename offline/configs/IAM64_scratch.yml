@@ -1,0 +1,49 @@
+model:
+  stable_dif_path: /data/wjp/Handwriting/HAUCH/stable-diffusion-v1-5
+  device: cuda
+  in_channels: 4
+  out_channels: 4
+  num_res_blocks: 1
+  num_heads: 4
+  model_channels: 512
+  resolution: 64
+  noise_offset: 0.0
+  channel_mult: [1, 1]
+  attention_ds: [1, 1]
+
+solver:
+  base_lr: 0.0001
+  epochs: 100
+  warmup_iters: 20000
+  type: AdamW
+  grad_l2_clip: 5.0
+
+train:
+  type: True
+  log_name: debug
+  out_dir: train_output
+  batch_size: 128
+  validate_epochs: 1
+  seed: 1001
+  gradient_accumulation_steps: 1
+  checkpoint_interval_steps: 10000
+  precision: bf16
+
+test:
+  type: False
+  batch_size: 8
+  out_dir: test_output
+  validation_batches: 1
+  validation_sampling_steps: 20
+
+data_loader:
+  num_samples: 5
+  num_workers: 8
+  data_dir: /data/wjp/Handwriting/HAUCH/offline/offline_data
+
+vae:
+  config: models/vae/VAE_64x768.json
+  checkpoint: vae_output/model/280000-ckpt.pt
+
+pretrained:
+  style_encoder: style_output/model/337013-ckpt.pt

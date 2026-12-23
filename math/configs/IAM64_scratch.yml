@@ -1,0 +1,38 @@
+model:
+  in_channels: 3
+  out_channels: 3
+  num_res_blocks: 1
+  num_heads: 4
+  model_channels: 128
+  embedding_dim: 128
+  noise_offset: 0.0
+  channel_mult: [1, 2, 4, 4]
+  attention_ds: [8]
+  gradient_checkpointing: true
+solver:
+  base_lr: 0.0001
+  epochs: 5000
+train:
+  out_dir: train_output
+  batch_size: 5
+  gradient_accumulation_steps: 2
+  checkpoint_interval_steps: 1000
+  validate_epochs: 1
+  seed: 1001
+
+test:
+  batch_size: 4
+  validation_batches: 4
+  validation_sampling_steps: 10
+
+vae:
+  config: vae/VAE_64x768.json
+  output_dir: vae_output
+  batch_size: 2
+  epochs: 10
+  lr: 0.0001
+  checkpoint_interval: 10000
+
+data_loader:
+  num_workers: 4
+  data_dir: /home/SupremeU/projects/math/formula_dataset

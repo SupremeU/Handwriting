@@ -1,0 +1,87 @@
+from copy import deepcopy
+
+import yaml
+
+
+class AttrDict(dict):
+    __getattr__ = dict.__getitem__
+    __setattr__ = dict.__setitem__
+
+
+cfg = AttrDict(
+    model=AttrDict(
+        device="cuda",
+        resolution=64,
+    ),
+    solver=AttrDict(
+        base_lr=0.0001,
+        epochs=100,
+        warmup_iters=20000,
+        type="AdamW",
+        grad_l2_clip=5.0,
+    ),
+    train=AttrDict(
+        type=True,
+        log_name="debug",
+        out_dir="train_output",
+        batch_size=64,
+        validate_epochs=1,
+        seed=1001,
+        gradient_accumulation_steps=1,
+        checkpoint_interval_steps=10000,
+        precision="bf16",
+    ),
+    test=AttrDict(
+        type=False,
+        batch_size=8,
+        out_dir="test_output",
+        validation_batches=1,
+        max_len=400,
+    ),
+    data_loader=AttrDict(
+        num_workers=8,
+        num_samples=5,
+        data_dir="/data/wjp/Handwriting/HAUCH/online/online_data",
+    ),
+)
+
+
+def _to_attr_dict(value):
+    if isinstance(value, dict):
+        return AttrDict({key: _to_attr_dict(item) for key, item in value.items()})
+    return value
+
+
+def _merge(source, target, prefix=""):
+    for key, value in source.items():
+        full_key = f"{prefix}.{key}" if prefix else key
+        if key not in target:
+            raise KeyError(f"Non-existent config key: {full_key}")
+
+        current = target[key]
+        if isinstance(current, dict):
+            if not isinstance(value, dict):
+                raise TypeError(f"Config section must be a mapping: {full_key}")
+            _merge(value, current, full_key)
+        else:
+            if isinstance(current, list) and isinstance(value, tuple):
+                value = list(value)
+            elif type(value) is not type(current):
+                raise TypeError(
+                    f"Type mismatch for {full_key}: "
+                    f"expected {type(current).__name__}, got {type(value).__name__}"
+                )
+            target[key] = deepcopy(value)
+
+
+def cfg_from_file(filename):
+    with open(filename, "r", encoding="utf-8") as file:
+        values = _to_attr_dict(yaml.safe_load(file))
+    _merge(values, cfg)
+
+
+merge_cfg_from_file = cfg_from_file
+
+
+def assert_and_infer_cfg():
+    return cfg
