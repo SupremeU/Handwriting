@@ -61,9 +61,9 @@ def main(options):
                 f"{data['writers'][index].item()}-{data['target_chars'][index]}.png"
             )
             save_images(
-                targets[index].unsqueeze(0),
-                os.path.join(logs["sample"], filename),
                 prediction.unsqueeze(0),
+                os.path.join(logs["sample"], filename),
+                originals=targets[index].unsqueeze(0),
             )
 
     logger.info("Saved samples to %s", logs["sample"])
