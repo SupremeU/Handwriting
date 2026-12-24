@@ -39,7 +39,7 @@ test:
 data_loader:
   num_samples: 5
   num_workers: 8
-  data_dir: /data/wjp/Handwriting/HAUCH/offline/offline_data
+  data_dir: offline_data
 
 vae:
   config: models/vae/VAE_64x768.json

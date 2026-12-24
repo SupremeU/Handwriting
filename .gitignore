@@ -18,3 +18,6 @@ offline/vae_output/
 
 # Local datasets and third-party references
 math/formula_dataset/
+offline/offline_data/
+online/online_data/
+Datasets.tar.gz

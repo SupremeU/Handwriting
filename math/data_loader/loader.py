@@ -14,20 +14,21 @@ from torch.utils.data import Dataset
 from torchvision import transforms
 
 from formula_dataset.read_dataset import FormulaDataset
+from parse_config import cfg
 
 
-DATASET_DIR = Path(__file__).resolve().parents[1] / "formula_dataset"
-INDEX_PATH = DATASET_DIR / "index.sqlite"
-VOCAB_PATH = DATASET_DIR / "vocab.json"
+def _dataset_dir():
+    return Path(cfg.data_loader.data_dir)
 
 
-def _open_index():
-    uri = f"{INDEX_PATH.resolve().as_uri()}?mode=ro&immutable=1"
+def _open_index(dataset_dir):
+    index_path = dataset_dir / "index.sqlite"
+    uri = f"{index_path.resolve().as_uri()}?mode=ro&immutable=1"
     return sqlite3.connect(uri, uri=True)
 
 
 def load_dataset_vocab():
-    with VOCAB_PATH.open(encoding="utf-8") as vocab_file:
+    with (_dataset_dir() / "vocab.json").open(encoding="utf-8") as vocab_file:
         return json.load(vocab_file)
 
 
@@ -35,6 +36,7 @@ class LGDataset(Dataset):
     """Load formulas with at most 25 symbols from the 512-image dataset."""
 
     def __init__(self, training=True):
+        self.dataset_dir = _dataset_dir()
         self.vocab = load_dataset_vocab()
         self.node_types = self.vocab["object_name_to_idx"]
         self.edge_types = self.vocab["pred_name_to_idx"]
@@ -47,7 +49,7 @@ class LGDataset(Dataset):
             ]
         )
 
-        with _open_index() as db:
+        with _open_index(self.dataset_dir) as db:
             sample_ids = [
                 row[0]
                 for row in db.execute(
@@ -105,7 +107,7 @@ class LGDataset(Dataset):
         if self._reader_pid != pid:
             if self._reader is not None:
                 self._reader.close()
-            self._reader = FormulaDataset(DATASET_DIR)
+            self._reader = FormulaDataset(self.dataset_dir)
             self._reader_pid = pid
         return self._reader
 

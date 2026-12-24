@@ -1,6 +1,10 @@
 from copy import deepcopy
+from pathlib import Path
 
 import yaml
+
+
+PROJECT_DIR = Path(__file__).resolve().parent
 
 
 class AttrDict(dict):
@@ -56,7 +60,7 @@ cfg = AttrDict(
     ),
     data_loader=AttrDict(
         num_workers=4,
-        data_dir="/home/SupremeU/projects/Handwriting/math/formula_dataset",
+        data_dir=str(PROJECT_DIR / "formula_dataset"),
     ),
 )
 
@@ -93,6 +97,10 @@ def cfg_from_file(filename):
     with open(filename, "r", encoding="utf-8") as file:
         values = _to_attr_dict(yaml.safe_load(file))
     _merge(values, cfg)
+    data_dir = Path(cfg.data_loader.data_dir).expanduser()
+    if not data_dir.is_absolute():
+        data_dir = PROJECT_DIR / data_dir
+    cfg.data_loader.data_dir = str(data_dir.resolve())
 
 
 merge_cfg_from_file = cfg_from_file

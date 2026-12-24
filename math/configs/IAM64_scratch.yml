@@ -43,4 +43,4 @@ vae:
 
 data_loader:
   num_workers: 4
-  data_dir: /home/SupremeU/projects/Handwriting/math/formula_dataset
+  data_dir: formula_dataset
