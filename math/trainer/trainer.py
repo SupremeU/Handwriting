@@ -121,13 +121,15 @@ class Trainer:
                     valid,
                     sampling_steps=cfg.test.validation_sampling_steps,
                 )
-            for sample, name in zip(samples, names):
+            targets = (images / 2 + 0.5).clamp(0, 1)
+            for sample, target, name in zip(samples, targets, names):
                 filename = (
                     f"step-{self.global_step}-epoch-{epoch + 1}-{name}.png"
                 )
                 save_images(
                     sample.unsqueeze(0),
                     os.path.join(self.sample_dir, filename),
+                    originals=target.unsqueeze(0),
                 )
         model.train()
 
