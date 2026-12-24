@@ -33,23 +33,26 @@ def main(args):
     validation_loader = make_loader(False)
 
     relation_ids = vocab["pred_name_to_idx"]
-    major_relation_ids = {
+    boundary_relation_ids = {
         relation_ids[name]
-        for name in ("Above", "Below", "Inside")
+        for name in ("Above", "Below", "Inside", "Sup", "Sub", "lSup")
         if name in relation_ids
     }
-    script_relation_ids = {
-        relation_ids[name]
-        for name in ("Sup", "Sub", "lSup")
-        if name in relation_ids
+    fraction_class_ids = {
+        vocab["object_name_to_idx"]["\\frac"]
+        if "\\frac" in vocab["object_name_to_idx"]
+        else -1
     }
 
     model = SceneVAEModel(
         cfg,
         len(vocab["object_idx_to_name"]),
         len(vocab["pred_idx_to_name"]),
-        major_relation_ids=major_relation_ids,
-        script_relation_ids=script_relation_ids,
+        fraction_class_ids=fraction_class_ids,
+        boundary_relation_ids=boundary_relation_ids,
+        above_relation_id=relation_ids["Above"],
+        below_relation_id=relation_ids["Below"],
+        inside_relation_id=relation_ids["Inside"],
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.solver.base_lr)
     vae_loss = VaeGaussCriterion()
@@ -68,7 +71,7 @@ def main(args):
             _, objects, boxes, triples, object_to_image, _, _, _ = batch
 
             hierarchy = model.build_hierarchy(
-                objects.numel(), triples, boxes
+                objects, triples, boxes, object_to_image
             )
             hierarchy = hierarchy_to_device(hierarchy, device)
 
@@ -85,9 +88,12 @@ def main(args):
                 hierarchy=hierarchy,
             )
             box_error = box_loss(predicted_boxes, boxes)
-            scaffold_error = box_loss(
-                predicted_scaffolds, hierarchy["scaffold_boxes"]
-            )
+            if predicted_scaffolds.numel():
+                scaffold_error = box_loss(
+                    predicted_scaffolds, hierarchy["target_unit_boxes"]
+                )
+            else:
+                scaffold_error = predicted_scaffolds.sum()
             kl_error = vae_loss(mean, log_variance)
             loss = 10.0 * (box_error + scaffold_error) + 0.1 * kl_error
             optimizer.zero_grad(set_to_none=True)
@@ -124,7 +130,9 @@ def main(args):
         model.eval()
         batch = next(iter(validation_loader))
         _, objects, boxes, triples, object_to_image, _, names, _ = batch
-        hierarchy = model.build_hierarchy(objects.numel(), triples)
+        hierarchy = model.build_hierarchy(
+            objects, triples, None, object_to_image
+        )
         hierarchy = hierarchy_to_device(hierarchy, device)
         objects = objects.to(device)
         boxes = boxes.to(device)
@@ -133,6 +141,7 @@ def main(args):
         predicted_boxes, _ = model.sample(
             objects,
             triples,
+            obj_to_img=object_to_image,
             hierarchy=hierarchy,
             device=device,
         )
