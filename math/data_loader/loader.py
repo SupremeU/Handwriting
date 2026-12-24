@@ -35,8 +35,9 @@ def load_dataset_vocab():
 class LGDataset(Dataset):
     """Load formulas with at most 25 symbols from the 512-image dataset."""
 
-    def __init__(self, training=True):
+    def __init__(self, training=True, load_images=True):
         self.dataset_dir = _dataset_dir()
+        self.load_images = load_images
         self.vocab = load_dataset_vocab()
         self.node_types = self.vocab["object_name_to_idx"]
         self.edge_types = self.vocab["pred_name_to_idx"]
@@ -92,11 +93,13 @@ class LGDataset(Dataset):
         sample_id = self.samples[index]
         reader = self._get_reader()
 
-        image_bytes = reader.read_member(sample_id, "image_512")
         lg = reader.read_member(sample_id, "lg").decode("utf-8")
-
-        with Image.open(io.BytesIO(image_bytes)) as image:
-            image = self.image_transforms(image.convert("RGB"))
+        if self.load_images:
+            image_bytes = reader.read_member(sample_id, "image_512")
+            with Image.open(io.BytesIO(image_bytes)) as image:
+                image = self.image_transforms(image.convert("RGB"))
+        else:
+            image = torch.empty(0)
 
         objs, boxes, triples = self._parse_lg(lg)
         meta_data = self._make_meta_data(objs, boxes)

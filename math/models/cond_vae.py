@@ -1,293 +1,388 @@
-import sys
-from tqdm import tqdm
+from collections import deque
 
 import torch
-import torch.nn as nn
-import numpy as np
-import torch.distributed as dist
-from .gcn import GraphTripleConvNet, _init_weights, build_mlp, GraphTripleConv
-class AttentionModule2(torch.nn.Module):
+from torch import nn
 
-    def __init__(self, dim):
-        super(AttentionModule2, self).__init__()
-        self.dim = dim
-        self.setup_weights()
-        self.init_parameters()
-
-    def setup_weights(self):
-        self.weight_matrix = torch.nn.Parameter(torch.Tensor(self.dim, self.dim))
-
-    def init_parameters(self):
-        torch.nn.init.xavier_uniform_(self.weight_matrix)
-
-    def forward(self, embedding, obj_to_img):
-        representations = []
-        N = obj_to_img.data.max().item() + 1
-        for i in range(N):
-            emb = embedding[obj_to_img == i]
-            O, D = emb.shape
-            global_context = torch.mean(torch.matmul(emb, self.weight_matrix), dim=0)
-            transformed_global = torch.tanh(global_context)
-            sigmoid_scores = torch.sigmoid(torch.mm(emb, transformed_global.view(-1, 1)))
-            representation = torch.mm(torch.t(emb), sigmoid_scores).reshape(1, -1)
-            representations.append(representation)
-        return torch.cat(representations, dim=0)
+from .gcn import GraphTripleConvNet, _init_weights, build_mlp
 
 
-class LayoutDiscriminator(nn.Module):
-    def __init__(self, vocab):
-        super(LayoutDiscriminator, self).__init__()
-        self.vocab = vocab
-        num_objs = len(vocab['object_idx_to_name'])
-        num_preds = len(vocab['pred_idx_to_name'])
-        self.obj_embeddings = nn.Embedding(num_objs + 1, 64)
-        self.pred_embeddings = nn.Embedding(num_preds, 64)
-        self.model = nn.Sequential(
-            nn.Linear(64, 64),
-            nn.BatchNorm1d(64),
-            nn.ReLU(),
-            nn.Linear(64, 1),
-            nn.Sigmoid()
+class FourierBoxEncoder(nn.Module):
+    """Encode normalized xyxy boxes with sinusoidal features and an MLP."""
+
+    def __init__(self, embedding_dim, num_frequencies=8):
+        super().__init__()
+        frequencies = (
+            (2.0 ** torch.arange(num_frequencies, dtype=torch.float32))
+            * torch.pi
         )
-        self.linear = nn.Sequential(
-            nn.Linear(64 + 4, 64),
-            nn.BatchNorm1d(64),
-            nn.ReLU(),
+        self.register_buffer("frequencies", frequencies, persistent=False)
+        feature_dim = 4 * 2 * num_frequencies
+        self.net = nn.Sequential(
+            nn.Linear(feature_dim, embedding_dim),
+            nn.SiLU(),
+            nn.Linear(embedding_dim, embedding_dim),
         )
-        gconv_kwargs = {
-            'input_dim_obj': 64,
-            'input_dim_pred': 64,
-            'hidden_dim': 64,
-            'pooling': 'avg'
+
+    def forward(self, boxes):
+        dtype = self.net[0].weight.dtype
+        coords = boxes.to(dtype=dtype) * 2.0 - 1.0
+        angles = coords.unsqueeze(-1) * self.frequencies.to(
+            device=boxes.device, dtype=dtype
+        )
+        features = torch.cat((angles.sin(), angles.cos()), dim=-1)
+        return self.net(features.flatten(start_dim=1))
+
+
+def build_layout_hierarchy(
+    num_objects,
+    triples,
+    boxes,
+    major_relation_ids,
+    script_relation_ids,
+):
+    """Build non-overlapping sub-expression groups and a coarse graph.
+
+    Nodes with children through Above/Below/Inside are treated as structural
+    anchors. Their direct structural/script children and the following internal
+    chain are grouped with the anchor until a nested structural anchor is met.
+    Remaining symbol/script atoms form their own groups.
+    """
+
+    major_ids = {int(value) for value in major_relation_ids}
+    script_ids = {int(value) for value in script_relation_ids}
+    anchor_child_ids = major_ids | script_ids
+
+    triple_list = triples.detach().cpu().tolist() if triples.numel() else []
+    adjacency = [[] for _ in range(num_objects)]
+    script_adjacency = [[] for _ in range(num_objects)]
+    major_anchors = set()
+
+    for source, relation, target in triple_list:
+        adjacency[source].append((relation, target))
+        if relation in major_ids:
+            major_anchors.add(source)
+        if relation in script_ids:
+            script_adjacency[source].append(target)
+            script_adjacency[target].append(source)
+
+    assigned = {}
+    groups = []
+
+    for anchor in sorted(major_anchors):
+        if anchor in assigned:
+            continue
+        group_id = len(groups)
+        assigned[anchor] = group_id
+        members = [anchor]
+        queue = deque()
+
+        for relation, child in adjacency[anchor]:
+            if (
+                relation in anchor_child_ids
+                and child not in major_anchors
+                and child not in assigned
+            ):
+                assigned[child] = group_id
+                queue.append(child)
+
+        while queue:
+            node = queue.popleft()
+            members.append(node)
+            for _, child in adjacency[node]:
+                if child in major_anchors or child in assigned:
+                    continue
+                assigned[child] = group_id
+                queue.append(child)
+        groups.append(sorted(members))
+
+    for node in range(num_objects):
+        if node in assigned:
+            continue
+        group_id = len(groups)
+        assigned[node] = group_id
+        members = []
+        queue = deque([node])
+        while queue:
+            current = queue.popleft()
+            members.append(current)
+            for child in script_adjacency[current]:
+                if child in assigned or child in major_anchors:
+                    continue
+                assigned[child] = group_id
+                queue.append(child)
+        groups.append(sorted(members))
+
+    group_ids = torch.tensor(
+        [assigned[index] for index in range(num_objects)], dtype=torch.long
+    )
+
+    coarse_edges = sorted(
+        {
+            (assigned[source], relation, assigned[target])
+            for source, relation, target in triple_list
+            if assigned[source] != assigned[target]
         }
-        self.gconv = GraphTripleConv(**gconv_kwargs)
-        self.gconv_net = GraphTripleConvNet(**gconv_kwargs)
-        self.encoder = AttentionModule2(dim=64)
-        self.fuse_linear = nn.Linear(128, 64)
-        self.apply(weight_init)
+    )
+    coarse_edges = torch.tensor(coarse_edges, dtype=torch.long).reshape(-1, 3)
 
-    def forward(self, objs, boxes, triples, obj_to_img):
-        boxes = self._normalize(boxes)
-        objs_vecs = self.obj_embeddings(objs)
-        objs_vecs = torch.cat([objs_vecs, boxes], dim=1)
-        objs_vecs = self.linear(objs_vecs)
-        s, p, o = triples.chunk(3, dim=1)
-        s, p, o = [x.squeeze(1) for x in [s, p, o]]
-        edges = torch.stack([s, o], dim=1)
-        pred_vecs = self.pred_embeddings(p)
-        objs_vecs, pred_vecs = self.gconv(objs_vecs, pred_vecs, edges)
-        objs_vecs, pred_vecs = self.gconv_net(objs_vecs, pred_vecs, edges)
-        graph_embeddings = self.encoder(objs_vecs, obj_to_img)
+    intra_edges = [
+        (source, relation, target)
+        for source, relation, target in triple_list
+        if assigned[source] == assigned[target]
+    ]
+    intra_edges = torch.tensor(intra_edges, dtype=torch.long).reshape(-1, 3)
 
-        validity = self.model(graph_embeddings)
-        return validity
+    scaffold_boxes = None
+    if boxes is not None:
+        cpu_boxes = boxes.detach().cpu().float()
+        scaffold_boxes = torch.empty((len(groups), 4), dtype=torch.float32)
+        for group_id, members in enumerate(groups):
+            member_boxes = cpu_boxes[members]
+            scaffold_boxes[group_id, :2] = member_boxes[:, :2].min(dim=0).values
+            scaffold_boxes[group_id, 2:] = member_boxes[:, 2:].max(dim=0).values
 
-    def _normalize(self, boxes):
-        with torch.no_grad():
-            m = boxes.mean(dim=0)
-            s = boxes.std(dim=0)
-        return (boxes - m) / (s + 1e-7)
+    return {
+        "group_ids": group_ids,
+        "num_groups": len(groups),
+        "scaffold_boxes": scaffold_boxes,
+        "coarse_edges": coarse_edges,
+        "intra_edges": intra_edges,
+    }
 
-def weight_init(m):
-    classname = m.__class__.__name__
-    if classname.find('Conv2d') != -1:
-         torch.nn.init.xavier_normal_(m.weight.data)
-         torch.nn.init.constant_(m.bias.data, 0.0)
-    elif classname.find('Linear') != -1:
-         torch.nn.init.xavier_normal_(m.weight)
-         torch.nn.init.constant_(m.bias, 0.0)
+
+def hierarchy_to_device(hierarchy, device):
+    return {
+        key: value.to(device) if torch.is_tensor(value) else value
+        for key, value in hierarchy.items()
+    }
+
+
+def _ordered_xyxy(boxes):
+    x = torch.sort(torch.stack((boxes[:, 0], boxes[:, 2]), dim=1), dim=1).values
+    y = torch.sort(torch.stack((boxes[:, 1], boxes[:, 3]), dim=1), dim=1).values
+    return torch.stack((x[:, 0], y[:, 0], x[:, 1], y[:, 1]), dim=1)
+
+
+def _relative_to_global(relative_boxes, scaffold_boxes, group_ids):
+    scaffold = scaffold_boxes[group_ids]
+    relative_x = torch.sort(
+        torch.stack((relative_boxes[:, 0], relative_boxes[:, 2]), dim=1), dim=1
+    ).values
+    relative_y = torch.sort(
+        torch.stack((relative_boxes[:, 1], relative_boxes[:, 3]), dim=1), dim=1
+    ).values
+
+    widths = (scaffold[:, 2] - scaffold[:, 0]).clamp_min(1e-6)
+    heights = (scaffold[:, 3] - scaffold[:, 1]).clamp_min(1e-6)
+
+    x1 = scaffold[:, 0] + relative_x[:, 0] * widths
+    x2 = scaffold[:, 0] + relative_x[:, 1] * widths
+    y1 = scaffold[:, 1] + relative_y[:, 0] * heights
+    y2 = scaffold[:, 1] + relative_y[:, 1] * heights
+    return torch.stack((x1, y1, x2, y2), dim=1).clamp(0.0, 1.0)
 
 
 class SceneVAEModel(nn.Module):
-    """
-    VAE-based network for scene generation and manipulation from a scene graph.
-    It has a separate embedding of shape and bounding box latents.
-    """
-    def __init__(self, args, num_objs, num_rels):
-        super(SceneVAEModel, self).__init__()
+    """Hierarchical graph VAE for formula layout planning."""
 
-        gconv_dim = args.model.embedding_dim          # 64
-        gconv_hidden_dim = gconv_dim * 4        # 64 * 4
-        box_embedding_dim = args.model.embedding_dim  # 64
-        obj_embedding_dim = args.model.embedding_dim  # 64
+    def __init__(
+        self,
+        args,
+        num_objs,
+        num_rels,
+        major_relation_ids=(),
+        script_relation_ids=(),
+    ):
+        super().__init__()
+        self.latent_dim = args.model.embedding_dim
+        gconv_dim = self.latent_dim
+        gconv_hidden_dim = gconv_dim * 4
+        self.major_relation_ids = frozenset(
+            int(value) for value in major_relation_ids
+        )
+        self.script_relation_ids = frozenset(
+            int(value) for value in script_relation_ids
+        )
 
-
-        self.obj_embeddings_encoder = nn.Embedding(num_objs + 1, obj_embedding_dim)
-        self.obj_embeddings_decoder = nn.Embedding(num_objs + 1, obj_embedding_dim)
-        self.rel_embeddings_encoder = nn.Embedding(num_rels, args.model.embedding_dim * 2)
-        self.rel_embeddings_decoder = nn.Embedding(num_rels, args.model.embedding_dim * 2)
-        self.box_embeddings = nn.Linear(4, box_embedding_dim)
+        self.obj_embeddings_encoder = nn.Embedding(num_objs + 1, gconv_dim)
+        self.obj_embeddings_decoder = nn.Embedding(num_objs + 1, gconv_dim)
+        self.rel_embeddings_encoder = nn.Embedding(num_rels, gconv_dim * 2)
+        self.rel_embeddings_decoder = nn.Embedding(num_rels, gconv_dim * 2)
+        self.box_embeddings = FourierBoxEncoder(gconv_dim)
 
         self.mlp_mean_var = build_mlp(
-            [args.model.embedding_dim * 2, gconv_hidden_dim, args.model.embedding_dim * 2], 
+            [gconv_dim * 2, gconv_hidden_dim, gconv_dim * 2],
             batch_norm="batch",
-            final_nonlinearity=True
+            final_nonlinearity=True,
         )
         self.mlp_mean = build_mlp(
-            [args.model.embedding_dim * 2, box_embedding_dim], 
-            batch_norm="batch", 
-            final_nonlinearity=False
+            [gconv_dim * 2, gconv_dim],
+            batch_norm="batch",
+            final_nonlinearity=False,
         )
         self.mlp_var = build_mlp(
-            [args.model.embedding_dim * 2, box_embedding_dim], 
-            batch_norm="batch",  
-            final_nonlinearity=False
-        )
-        self.mlp_box = build_mlp(
-            [args.model.embedding_dim * 2, gconv_hidden_dim, 4], 
-            batch_norm="batch", 
-            final_nonlinearity=False
-        )
-        # self.mlp_box = build_mlp(
-        #     [args.embedding_dim * 2 + 512, gconv_hidden_dim, 4], 
-        #     batch_norm="batch", 
-        #     final_nonlinearity=True
-        # )
-
-        self.cond_mlp = build_mlp(
-            [gconv_dim * 2, 960, 512], 
-            batch_norm="batch", 
-            final_nonlinearity=False
+            [gconv_dim * 2, gconv_dim],
+            batch_norm="batch",
+            final_nonlinearity=False,
         )
 
-        gconv_encoder_kwargs = {
-            'input_dim_obj':        gconv_dim * 2,
-            'input_dim_pred':       gconv_dim * 2,
-            'hidden_dim':           gconv_hidden_dim,
-            'num_layers':           5,
-            'pooling':              'avg',
-            'mlp_normalization':    'batch',
-            'residual':             True
-        }
+        self.gconv_encoder = GraphTripleConvNet(
+            input_dim_obj=gconv_dim * 2,
+            input_dim_pred=gconv_dim * 2,
+            hidden_dim=gconv_hidden_dim,
+            num_layers=5,
+            pooling="avg",
+            mlp_normalization="batch",
+            residual=True,
+        )
+        self.gconv_scaffold = GraphTripleConvNet(
+            input_dim_obj=gconv_dim * 2,
+            input_dim_pred=gconv_dim * 2,
+            hidden_dim=gconv_hidden_dim,
+            num_layers=3,
+            pooling="avg",
+            mlp_normalization="none",
+            residual=True,
+        )
+        self.mlp_scaffold = build_mlp(
+            [gconv_dim * 2, gconv_hidden_dim, 4],
+            batch_norm="none",
+            final_nonlinearity=False,
+        )
 
-        gconv_decoder_kwargs = {
-            'input_dim_obj':        gconv_dim * 2,
-            'input_dim_pred':       gconv_dim * 2,
-            'hidden_dim':           gconv_hidden_dim,
-            'num_layers':           5,
-            'pooling':              'avg',
-            'mlp_normalization':    'batch',
-            'residual':             True
-        }
+        self.fine_fusion = build_mlp(
+            [gconv_dim * 3, gconv_hidden_dim, gconv_dim * 2],
+            batch_norm="none",
+            final_nonlinearity=True,
+        )
+        self.gconv_symbol = GraphTripleConvNet(
+            input_dim_obj=gconv_dim * 2,
+            input_dim_pred=gconv_dim * 2,
+            hidden_dim=gconv_hidden_dim,
+            num_layers=5,
+            pooling="avg",
+            mlp_normalization="none",
+            residual=True,
+        )
+        self.mlp_box_relative = build_mlp(
+            [gconv_dim * 2, gconv_hidden_dim, 4],
+            batch_norm="none",
+            final_nonlinearity=False,
+        )
 
-        gconv_conditioner_kwargs = {
-            'input_dim_obj':        gconv_dim * 2,
-            'input_dim_pred':       gconv_dim * 2,
-            'hidden_dim':           gconv_hidden_dim,
-            'num_layers':           5,
-            'pooling':              'avg',
-            'mlp_normalization':    'batch',
-            'residual':             True
-        }
+        for module in (
+            self.box_embeddings,
+            self.mlp_mean_var,
+            self.mlp_mean,
+            self.mlp_var,
+            self.mlp_scaffold,
+            self.fine_fusion,
+            self.mlp_box_relative,
+        ):
+            module.apply(_init_weights)
 
-        self.gconv_encoder = GraphTripleConvNet(**gconv_encoder_kwargs)
-        self.gconv_decoder = GraphTripleConvNet(**gconv_decoder_kwargs)
-        self.gconv_conditioner = GraphTripleConvNet(**gconv_conditioner_kwargs)
-
-        # initialization
-        self.box_embeddings.apply(_init_weights)
-        self.mlp_mean_var.apply(_init_weights)
-        self.mlp_mean.apply(_init_weights)
-        self.mlp_var.apply(_init_weights)
-        self.mlp_box.apply(_init_weights)
-
+    def build_hierarchy(self, num_objects, triples, boxes=None):
+        return build_layout_hierarchy(
+            num_objects,
+            triples,
+            boxes,
+            self.major_relation_ids,
+            self.script_relation_ids,
+        )
 
     def encoder(self, objs, boxes, triples, obj_to_img=None):
-        O, T = objs.size(0), triples.size(0)
-        s, p, o = triples.chunk(3, dim=1)               # Shape: (T, 1), s-subject, p-predicate (relation), o-object
-        s, p, o = [x.squeeze(1) for x in [s, p, o]]     # Shape: (T,)
-        edges = torch.stack([s, o], dim=1)              # Shape: (T, 2)
+        obj_embs = torch.cat(
+            (self.obj_embeddings_encoder(objs), self.box_embeddings(boxes)),
+            dim=1,
+        )
+        if triples.numel():
+            rel_embs = self.rel_embeddings_encoder(triples[:, 1])
+            all_embs, _ = self.gconv_encoder(
+                obj_embs, rel_embs, triples[:, [0, 2]]
+            )
+        else:
+            all_embs = obj_embs
 
-        #Relation Embeding
-        rel_embs = self.rel_embeddings_encoder(p)                 # Shape: (T, embedding_dim * 2) = (T, 64 * 2)
+        hidden = self.mlp_mean_var(all_embs)
+        mean = self.mlp_mean(hidden)
+        log_variance = self.mlp_var(hidden).clamp(-10.0, 10.0)
+        return mean, log_variance
 
-        # Node Embeding
-        obj_embs = self.obj_embeddings_encoder(objs)                # Shape: (O, embedding_dim) = (O, 64)
-        box_embs = self.box_embeddings(boxes)                       # Shape: (O, embedding_dim) = (O, 64)
-        obj_embs = torch.cat([obj_embs, box_embs], dim=1)           # Shape: (O, clip_dim + embedding_dim * 2) = (O, 512 + 64 * 2)
-        
-        # Encoding
-        all_embs, _ = self.gconv_encoder(obj_embs, rel_embs, edges)     # Shape: (O, clip_dim + embedding_dim * 2) = (O, 512 + 64 * 2)
-        all_embs = self.mlp_mean_var(all_embs)                          # Shape: (O, embedding_dim * 2) = (O, 64 * 2)
+    @staticmethod
+    def reparameterize(mean, log_variance):
+        std = torch.exp(0.5 * log_variance)
+        return mean + torch.randn_like(std) * std
 
-        mu = self.mlp_mean(all_embs)                                    # Shape: (O, embedding_dim) = (O, 64)
-        logvar = self.mlp_var(all_embs)                                 # Shape: (O, embedding_dim) = (O, 64)
+    @staticmethod
+    def _mean_pool(node_features, group_ids, num_groups):
+        sums = node_features.new_zeros(num_groups, node_features.size(1))
+        sums = sums.index_add(0, group_ids, node_features)
+        counts = node_features.new_zeros(num_groups, 1)
+        ones = node_features.new_ones(node_features.size(0), 1)
+        counts = counts.index_add(0, group_ids, ones)
+        return sums / counts.clamp_min(1.0)
 
-        return mu, logvar
-    
-    def reparameterize(self, mu, logvar):
-        std = torch.exp(0.5*logvar)
-        eps = torch.randn_like(std)
-        return mu + eps * std
-    
-    def decoder(self, objs, z, triples, obj_to_img=None):
-        s, p, o = triples.chunk(3, dim=1)               # (T, 1) each
-        s, p, o = [x.squeeze(1) for x in [s, p, o]]     # (T,) each
-        edges = torch.stack([s, o], dim=1)              # (T, 2)
+    def decoder(self, objs, z, triples, hierarchy):
+        group_ids = hierarchy["group_ids"]
+        num_groups = hierarchy["num_groups"]
+        class_embs = self.obj_embeddings_decoder(objs)
 
-        rel_embs = self.rel_embeddings_decoder(p)       # (T, embedding_dim)
-        obj_embs = self.obj_embeddings_decoder(objs)    # (O, embedding_dim)
-        obj_embs = torch.cat([obj_embs, z], dim=1)      # (O, embedding_dim * 2)
+        coarse_init = self._mean_pool(
+            torch.cat((class_embs, z), dim=1), group_ids, num_groups
+        )
+        coarse_edges = hierarchy["coarse_edges"]
+        if coarse_edges.numel():
+            coarse_rel = self.rel_embeddings_decoder(coarse_edges[:, 1])
+            coarse_hidden, _ = self.gconv_scaffold(
+                coarse_init, coarse_rel, coarse_edges[:, [0, 2]]
+            )
+        else:
+            coarse_hidden = coarse_init
 
-        all_embs, _ = self.gconv_decoder(obj_embs, rel_embs, edges)  # (O, embedding_dim * 2)
-        
-        box_pred = self.mlp_box(all_embs)                              # (O, 4)
+        scaffold_pred = _ordered_xyxy(
+            torch.sigmoid(self.mlp_scaffold(coarse_hidden))
+        )
 
-        return torch.sigmoid(box_pred)
-    
-    def conditioner(self, objs, z, triples, obj_to_img=None):
-        s, p, o = triples.chunk(3, dim=1)
-        s, p, o = [x.squeeze(1) for x in [s, p, o]]
-        edges = torch.stack([s, o], dim=1)
+        scaffold_features = self.box_embeddings(scaffold_pred)[group_ids]
+        fine_hidden = self.fine_fusion(
+            torch.cat((class_embs, z, scaffold_features), dim=1)
+        )
 
-        rel_embs = self.rel_embeddings_decoder(p)
-        obj_embs = self.obj_embeddings_decoder(objs)
-        obj_embs = torch.cat([obj_embs, z], dim=1)                     
+        intra_edges = hierarchy["intra_edges"]
+        if intra_edges.numel():
+            fine_rel = self.rel_embeddings_decoder(intra_edges[:, 1])
+            fine_hidden, _ = self.gconv_symbol(
+                fine_hidden, fine_rel, intra_edges[:, [0, 2]]
+            )
 
-        graph_embs, _ = self.gconv_conditioner(obj_embs, rel_embs, edges)  
-              
-        cond_embs = self.cond_mlp(graph_embs)                      
-        cond_embs = torch.unsqueeze(cond_embs, dim=0)                   
+        relative_pred = torch.sigmoid(self.mlp_box_relative(fine_hidden))
+        box_pred = _relative_to_global(
+            relative_pred, scaffold_pred, group_ids
+        )
+        return box_pred, scaffold_pred
 
-        uncond_embs = self.cond_mlp(obj_embs)                        
-        uncond_embs = torch.unsqueeze(uncond_embs, dim=0)             
+    def forward(self, objs, boxes, triples, obj_to_img=None, hierarchy=None):
+        if hierarchy is None:
+            hierarchy = self.build_hierarchy(objs.size(0), triples, boxes)
+            hierarchy = hierarchy_to_device(hierarchy, objs.device)
 
-        return uncond_embs, cond_embs
-    def forward(self, objs, boxes, triples, obj_to_img=None):
-        mu, logvar = self.encoder(objs, boxes, triples, obj_to_img)
-  
-        z = self.reparameterize(mu, logvar)
+        mean, log_variance = self.encoder(
+            objs, boxes, triples, obj_to_img=obj_to_img
+        )
+        z = self.reparameterize(mean, log_variance)
+        box_pred, scaffold_pred = self.decoder(objs, z, triples, hierarchy)
+        return mean, log_variance, box_pred, scaffold_pred
 
-        box_pred = self.decoder(objs, z, triples, obj_to_img)
-        uncond_embs, cond_embs = self.conditioner(objs, z, triples, obj_to_img)
-        
-        return mu, logvar, box_pred, cond_embs
+    @torch.no_grad()
+    def sample(self, objs, triples, hierarchy=None, device=None):
+        if device is None:
+            device = objs.device
+        if hierarchy is None:
+            hierarchy = self.build_hierarchy(objs.size(0), triples)
+            hierarchy = hierarchy_to_device(hierarchy, device)
 
-    def sample(self, mean_est, cov_est, objs, triples, obj_to_img, device='cuda'):
-        with torch.no_grad():
-            z = torch.from_numpy(np.random.multivariate_normal(mean_est, cov_est, objs.size(0))).float().to(device)
-            box_pred = self.decoder(objs, z, triples, obj_to_img)
-            uncond_embs, cond_embs = self.conditioner(objs, z, triples, obj_to_img)
-            return box_pred, cond_embs
-    
-    def collect_data_statistics(self, train_loader, logger=None, device='cuda'):
-        if logger is not None:
-            logger.info('Collecting data statistics...')
-        pbar = tqdm(train_loader, file=sys.stdout, dynamic_ncols=True)
-        mean_cat = []
-        for idx, batch in enumerate(pbar):
-            imgs, objs, layout, triples, obj_to_img, triple_to_img, name, meta_data = batch
-            objs, triples, layout, obj_to_img = objs.to(device), triples.to(device), layout.to(device), obj_to_img.to(device)
-            
-            mean, logvar = self.encoder(objs, layout, triples, obj_to_img)
-            mean, logvar = mean.cpu().clone(), logvar.cpu().clone()
-
-            mean = mean.data.cpu().clone()
-            mean_cat.append(mean)
-
-        mean_cat = torch.cat(mean_cat, dim=0)
-        mean_est = torch.mean(mean_cat, dim=0, keepdim=True)   # Shape: (1, embedding_dim) = (1, 64)
-        cov_est = np.cov((mean_cat - mean_est).numpy().T)
-        mean_est = mean_est[0]
-
-        return mean_est, cov_est
+        dtype = next(self.parameters()).dtype
+        z = torch.randn(
+            objs.size(0), self.latent_dim, device=device, dtype=dtype
+        )
+        return self.decoder(objs, z, triples, hierarchy)
