@@ -11,12 +11,15 @@ import os
 from parse_config import cfg
 import torchvision.transforms as transforms
 def save_images(images, path, originals=None):
+    nrow = 1
+    images = images.cpu()
     if originals is not None:
-        originals = originals.cpu()
-        images = images.cpu()
-        images = torch.cat([images, originals], dim=0)
+        originals = originals.to(dtype=images.dtype).cpu()
+        images = torch.stack((originals, images), dim=1)
+        images = images.reshape(-1, *images.shape[2:])
+        nrow = 2
 
-    grid = torchvision.utils.make_grid(images, nrow=1)  
+    grid = torchvision.utils.make_grid(images, nrow=nrow)
     im = torchvision.transforms.ToPILImage()(grid)
     im.save(path)
     return im

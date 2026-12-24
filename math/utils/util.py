@@ -8,11 +8,13 @@ import torchvision
 
 
 def save_images(images, path, originals=None):
+    nrow = 1
     if originals is not None:
-        images = torch.cat(
-            (images, originals.to(device=images.device, dtype=images.dtype)), dim=0
-        )
-    grid = torchvision.utils.make_grid(images.detach().cpu(), nrow=1)
+        originals = originals.to(device=images.device, dtype=images.dtype)
+        images = torch.stack((originals, images), dim=1)
+        images = images.reshape(-1, *images.shape[2:])
+        nrow = 2
+    grid = torchvision.utils.make_grid(images.detach().cpu(), nrow=nrow)
     torchvision.transforms.ToPILImage()(grid).save(path)
 
 

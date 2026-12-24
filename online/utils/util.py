@@ -63,9 +63,9 @@ def vis_genarate_samples(
         prediction_image = coords_render(
             prediction, split=True, width=64, height=64, thickness=1
         )
-        comparison = Image.new("RGB", (64, 128), (255, 255, 255))
-        comparison.paste(prediction_image.convert("RGB"), (0, 0))
-        comparison.paste(target_image.convert("RGB"), (0, 64))
+        comparison = Image.new("RGB", (128, 64), (255, 255, 255))
+        comparison.paste(target_image.convert("RGB"), (0, 0))
+        comparison.paste(prediction_image.convert("RGB"), (64, 0))
         comparison.save(subdirectory / f"{character}_{epoch}_{step}.jpg")
 
 
