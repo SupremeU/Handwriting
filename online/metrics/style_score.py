@@ -1,11 +1,13 @@
 import argparse
 import pickle
+import random
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset, random_split
+from torch.utils.data import DataLoader, Dataset, Subset
 from tqdm import tqdm
 
 from models.image_classifier import Content_Cls
@@ -17,6 +19,24 @@ ONLINE_DIR = Path(__file__).resolve().parents[1]
 
 def _normalize(images):
     return images.to(torch.float32) / 127.5 - 1.0
+
+
+def _stratified_split(labels, validation_fraction, seed):
+    rng = random.Random(seed)
+    grouped = defaultdict(list)
+    for index, label in enumerate(labels):
+        grouped[label].append(index)
+
+    train_indices = []
+    validation_indices = []
+    for label in sorted(grouped):
+        indices = grouped[label]
+        rng.shuffle(indices)
+        count = max(1, round(len(indices) * validation_fraction))
+        count = min(count, max(len(indices) - 1, 0))
+        validation_indices.extend(indices[:count])
+        train_indices.extend(indices[count:])
+    return train_indices, validation_indices
 
 
 def _load_checkpoint(model, path):
@@ -176,14 +196,11 @@ def train_style_classifier(
         max_samples=max_samples,
     )
     if validation_fraction > 0 and len(dataset) > 1:
-        validation_size = max(1, int(len(dataset) * validation_fraction))
-        train_size = len(dataset) - validation_size
-        generator = torch.Generator().manual_seed(seed)
-        train_dataset, validation_dataset = random_split(
-            dataset,
-            [train_size, validation_size],
-            generator=generator,
+        train_indices, validation_indices = _stratified_split(
+            dataset.labels, validation_fraction, seed
         )
+        train_dataset = Subset(dataset, train_indices)
+        validation_dataset = Subset(dataset, validation_indices)
     else:
         train_dataset = dataset
         validation_dataset = None

@@ -1,13 +1,14 @@
 import argparse
 import pickle
 import random
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset, IterableDataset
+from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import transforms
 from tqdm import tqdm
 
@@ -107,14 +108,11 @@ def load_characters(path=None):
         return canonical
     with Path(path).open("rb") as file:
         characters = pickle.load(file)
-    if isinstance(characters, str):
-        characters = list(characters)
-    elif isinstance(characters, dict):
+    if isinstance(characters, (str, dict)):
         characters = list(characters)
     else:
         characters = list(characters)
-    missing = set(canonical) - set(characters)
-    if missing:
+    if set(canonical) - set(characters):
         raise ValueError(
             "The content character list must contain all 3755 "
             "GB2312 level-1 characters"
@@ -154,98 +152,81 @@ class GeneratedContentImageDataset(Dataset):
         return image, label
 
 
-class ContentTrainBatches(IterableDataset):
-    def __init__(
-        self,
-        image_dir,
-        character_file=None,
-        *,
-        batch_size=128,
-        seed=1001,
-        max_writers=None,
-    ):
-        self.paths = sorted(
-            Path(image_dir).glob("*.pkl"),
-            key=lambda path: int(path.stem),
-        )
-        if max_writers is not None:
-            self.paths = self.paths[:max_writers]
-        if not self.paths:
-            raise FileNotFoundError(
-                f"No writer pkl files found under {image_dir}"
-            )
-        self.characters = load_characters(character_file)
+def _stratified_split(labels, validation_fraction, seed):
+    rng = random.Random(seed)
+    grouped = defaultdict(list)
+    for index, label in enumerate(labels):
+        grouped[label].append(index)
+
+    train_indices = []
+    validation_indices = []
+    for label in sorted(grouped):
+        indices = grouped[label]
+        rng.shuffle(indices)
+        count = max(1, round(len(indices) * validation_fraction))
+        count = min(count, max(len(indices) - 1, 0))
+        validation_indices.extend(indices[:count])
+        train_indices.extend(indices[count:])
+    return train_indices, validation_indices
+
+
+class ContentImageDataset(Dataset):
+    def __init__(self, image_dir, *, max_writers=None):
+        self.characters = gb2312_level1_characters()
         self.char_to_id = {
             character: index
             for index, character in enumerate(self.characters)
         }
-        self.batch_size = batch_size
-        self.seed = seed
-        self.epoch = 0
-
-    def set_epoch(self, epoch):
-        self.epoch = epoch
-
-    def __iter__(self):
-        worker_info = torch.utils.data.get_worker_info()
-        if worker_info is None:
-            worker_id = 0
-            worker_count = 1
-        else:
-            worker_id = worker_info.id
-            worker_count = worker_info.num_workers
-
-        paths = self.paths[worker_id::worker_count]
-        rng = random.Random(
-            self.seed + self.epoch * 100003 + worker_id * 97
+        paths = sorted(
+            Path(image_dir).glob("*.pkl"),
+            key=lambda path: int(path.stem),
         )
-        rng.shuffle(paths)
+        if max_writers is not None:
+            paths = paths[:max_writers]
+        if not paths:
+            raise FileNotFoundError(
+                f"No writer pkl files found under {image_dir}"
+            )
 
+        self.images = []
+        self.labels = []
         for path in paths:
             with path.open("rb") as file:
                 images = pickle.load(file)
-            samples = [
-                (
-                    np.asarray(array, dtype=np.uint8),
-                    self.char_to_id[character],
-                )
-                for character, array in images.items()
-                if character in self.char_to_id
-            ]
-            rng.shuffle(samples)
-            for start in range(0, len(samples), self.batch_size):
-                chunk = samples[start:start + self.batch_size]
-                stacked = np.stack(
-                    [array for array, _ in chunk], axis=0
-                )
-                if stacked.shape[1:] != (IMAGE_SIZE, IMAGE_SIZE):
+            for character, array in images.items():
+                label = self.char_to_id.get(character)
+                if label is None:
+                    continue
+                array = np.asarray(array, dtype=np.uint8)
+                if array.shape != (IMAGE_SIZE, IMAGE_SIZE):
                     raise ValueError(
-                        f"Expected 64x64 images in {path}, "
-                        f"got {stacked.shape[1:]}"
+                        f"Expected 64x64 image in {path}, got {array.shape}"
                     )
-                batch = (
-                    torch.from_numpy(stacked)
-                    .float()
-                    .unsqueeze(1)
-                    .div_(127.5)
-                    .sub_(1.0)
-                )
-                labels = torch.tensor(
-                    [label for _, label in chunk],
-                    dtype=torch.long,
-                )
-                yield batch, labels
+                self.images.append(array)
+                self.labels.append(label)
+        if not self.images:
+            raise ValueError("No images from the 3755 target classes found")
+        self.num_classes = len(self.characters)
+
+    def __len__(self):
+        return len(self.images)
+
+    def __getitem__(self, index):
+        image = torch.from_numpy(self.images[index]).float().unsqueeze(0)
+        image = image / 127.5 - 1.0
+        label = torch.tensor(self.labels[index], dtype=torch.long)
+        return image, label
 
 
 def train_content_classifier(
     image_dir,
-    character_file,
     output_path,
     *,
-    epochs=5,
+    epochs=20,
     batch_size=128,
     learning_rate=1e-3,
     workers=8,
+    validation_fraction=0.05,
     seed=1001,
     device=None,
     max_writers=None,
@@ -259,15 +240,35 @@ def train_content_classifier(
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
 
-    dataset = ContentTrainBatches(
-        image_dir,
-        character_file,
+    dataset = ContentImageDataset(image_dir, max_writers=max_writers)
+    if validation_fraction > 0 and len(dataset) > 1:
+        train_indices, validation_indices = _stratified_split(
+            dataset.labels, validation_fraction, seed
+        )
+        train_dataset = Subset(dataset, train_indices)
+        validation_dataset = Subset(dataset, validation_indices)
+    else:
+        train_dataset = dataset
+        validation_dataset = None
+
+    pin_memory = device.type == "cuda"
+    common = dict(
         batch_size=batch_size,
-        seed=seed,
-        max_writers=max_writers,
+        num_workers=workers,
+        pin_memory=pin_memory,
+        persistent_workers=workers > 0,
     )
+    train_loader = DataLoader(
+        train_dataset, shuffle=True, **common
+    )
+    validation_loader = (
+        DataLoader(validation_dataset, shuffle=False, **common)
+        if validation_dataset is not None
+        else None
+    )
+
     model = Content_Cls(
-        num_classes=len(dataset.characters),
+        num_classes=dataset.num_classes,
         pretrained_backbone=pretrained_backbone,
     ).to(device)
     optimizer = torch.optim.AdamW(
@@ -282,21 +283,15 @@ def train_content_classifier(
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    best_accuracy = -1.0
 
     for epoch in range(epochs):
-        dataset.set_epoch(epoch)
-        loader = DataLoader(
-            dataset,
-            batch_size=None,
-            num_workers=workers,
-            pin_memory=device.type == "cuda",
-        )
         model.train()
         correct = 0
         total = 0
         total_loss = 0.0
         progress = tqdm(
-            loader,
+            train_loader,
             desc=f"Content {epoch + 1}/{epochs}",
             dynamic_ncols=True,
         )
@@ -324,22 +319,35 @@ def train_content_classifier(
                 acc=f"{correct / max(total, 1):.4f}",
             )
         scheduler.step()
+
+        validation_accuracy = None
+        if validation_loader is not None:
+            validation_accuracy = evaluate_content_score(
+                model, validation_loader, device
+            )
+            score = validation_accuracy
+        else:
+            score = correct / max(total, 1)
+
         print(
             f"epoch={epoch + 1} "
             f"loss={total_loss / max(total, 1):.4f} "
-            f"acc={correct / max(total, 1):.4f}",
+            f"train_acc={correct / max(total, 1):.4f} "
+            f"val_acc={validation_accuracy}",
             flush=True,
         )
+        if score >= best_accuracy:
+            best_accuracy = score
+            torch.save(
+                {
+                    "state_dict": model.state_dict(),
+                    "num_classes": dataset.num_classes,
+                    "image_size": IMAGE_SIZE,
+                },
+                output_path,
+            )
 
-    torch.save(
-        {
-            "state_dict": model.state_dict(),
-            "num_classes": len(dataset.characters),
-            "image_size": IMAGE_SIZE,
-        },
-        output_path,
-    )
-    return output_path
+    return best_accuracy
 
 
 if __name__ == "__main__":
@@ -349,37 +357,29 @@ if __name__ == "__main__":
         type=Path,
         default=ONLINE_DIR / "online_data" / "test_img",
     )
-    parser.add_argument(
-        "--character-file",
-        type=Path,
-        default=None,
-        help=(
-            "Optional character list; defaults to the 3755 GB2312 "
-            "level-1 characters"
-        ),
-    )
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--validation-fraction", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=1001)
     parser.add_argument("--max-writers", type=int, default=None)
     parser.add_argument(
         "--pretrained-backbone",
         action="store_true",
-        help="Use ImageNet-pretrained ResNet18 layers for the content encoder",
+        help="Use ImageNet-pretrained ResNet18 layers for the classifier",
     )
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
     train_content_classifier(
         args.image_dir,
-        args.character_file,
         args.output,
         epochs=args.epochs,
         batch_size=args.batch_size,
         learning_rate=args.lr,
         workers=args.workers,
+        validation_fraction=args.validation_fraction,
         seed=args.seed,
         device=args.device,
         max_writers=args.max_writers,

@@ -82,7 +82,11 @@ class Content_Cls(nn.Module):
         self._reset_non_backbone_parameters()
 
     def _reset_non_backbone_parameters(self):
-        for module in (self.feature_ext.encoder, self.cls_head):
+        for module in (
+            self.feature_ext.encoder,
+            self.feature_ext.position,
+            self.cls_head,
+        ):
             for parameter in module.parameters():
                 if parameter.dim() > 1:
                     nn.init.xavier_uniform_(parameter)

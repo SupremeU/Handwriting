@@ -1,5 +1,5 @@
 from .content_score import (
-    ContentTrainBatches,
+    ContentImageDataset,
     ContentScore,
     GeneratedContentImageDataset,
     build_content_classifier,
@@ -22,7 +22,7 @@ __all__ = (
     "StyleScore",
     "ContentScore",
     "StyleImageDataset",
-    "ContentTrainBatches",
+    "ContentImageDataset",
     "GeneratedContentImageDataset",
     "build_style_classifier",
     "build_content_classifier",
