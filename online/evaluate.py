@@ -72,7 +72,6 @@ def main(opt):
 
     if opt.metric == "DTW":
         _require_package("lmdb", "lmdb", opt.metric)
-        _require_package("fastdtw", "fastdtw", opt.metric)
         test_dataset = Online_Dataset(data_path)
         print(
             "loading generated samples, the total amount of samples is",
@@ -88,7 +87,7 @@ def main(opt):
             num_workers=8,
         )
         dtw = fast_norm_len_dtw(test_loader)
-        print(f"the avg fast_norm_len_dtw is {dtw}")
+        print(f"the avg normalized DTW is {dtw}")
 
     if opt.metric == "Style_score":
         test_dataset = test_offline_Style_Dataset(data_path, False)
