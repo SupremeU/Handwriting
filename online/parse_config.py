@@ -45,7 +45,7 @@ cfg = AttrDict(
     data_loader=AttrDict(
         num_workers=8,
         num_samples=5,
-        data_dir=str(PROJECT_DIR / "online_data_math"),
+        data_dir=str(PROJECT_DIR / "online_data"),
     ),
 )
 

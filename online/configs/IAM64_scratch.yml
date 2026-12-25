@@ -30,4 +30,4 @@ test:
 data_loader:
   num_samples: 5
   num_workers: 8
-  data_dir: online_data_math
+  data_dir: online_data
