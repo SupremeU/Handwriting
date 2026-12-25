@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Dataset, IterableDataset, Subset
 from torchvision import transforms
 from tqdm import tqdm
 
@@ -82,13 +82,18 @@ def evaluate_content_score(model, data_loader, device=None):
     if device is None:
         device = next(model.parameters()).device
     device = torch.device(device)
+    was_training = model.training
+    model.eval()
     metric = ContentScore()
-    for images, labels in data_loader:
-        images = images.to(device)
-        if images.ndim == 3:
-            images = images.unsqueeze(1)
-        logits = model(images)
-        metric.update(logits, labels.to(device))
+    try:
+        for images, labels in data_loader:
+            images = images.to(device)
+            if images.ndim == 3:
+                images = images.unsqueeze(1)
+            logits = model(images)
+            metric.update(logits, labels.to(device))
+    finally:
+        model.train(was_training)
     return metric.compute()
 
 
@@ -218,11 +223,94 @@ class ContentImageDataset(Dataset):
         return image, label
 
 
+class ContentTrainBatches(IterableDataset):
+    def __init__(
+        self,
+        image_dir,
+        *,
+        batch_size=128,
+        seed=1001,
+        max_writers=None,
+    ):
+        self.paths = sorted(
+            Path(image_dir).glob("*.pkl"),
+            key=lambda path: int(path.stem),
+        )
+        if max_writers is not None:
+            self.paths = self.paths[:max_writers]
+        if not self.paths:
+            raise FileNotFoundError(
+                f"No writer pkl files found under {image_dir}"
+            )
+        self.characters = gb2312_level1_characters()
+        self.char_to_id = {
+            character: index
+            for index, character in enumerate(self.characters)
+        }
+        self.num_classes = len(self.characters)
+        self.batch_size = batch_size
+        self.seed = seed
+        self.epoch = 0
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+    def __iter__(self):
+        worker_info = torch.utils.data.get_worker_info()
+        if worker_info is None:
+            worker_id = 0
+            worker_count = 1
+        else:
+            worker_id = worker_info.id
+            worker_count = worker_info.num_workers
+
+        paths = self.paths[worker_id::worker_count]
+        rng = random.Random(
+            self.seed + self.epoch * 100003 + worker_id * 97
+        )
+        rng.shuffle(paths)
+
+        for path in paths:
+            with path.open("rb") as file:
+                images = pickle.load(file)
+            samples = []
+            for character, array in images.items():
+                label = self.char_to_id.get(character)
+                if label is None:
+                    continue
+                array = np.asarray(array, dtype=np.uint8)
+                if array.shape != (IMAGE_SIZE, IMAGE_SIZE):
+                    raise ValueError(
+                        f"Expected 64x64 image in {path}, got {array.shape}"
+                    )
+                samples.append((array, label))
+            rng.shuffle(samples)
+
+            for start in range(0, len(samples), self.batch_size):
+                chunk = samples[start:start + self.batch_size]
+                stacked = np.stack(
+                    [array for array, _ in chunk], axis=0
+                )
+                batch = (
+                    torch.from_numpy(stacked)
+                    .float()
+                    .unsqueeze(1)
+                    .div_(127.5)
+                    .sub_(1.0)
+                )
+                labels = torch.tensor(
+                    [label for _, label in chunk],
+                    dtype=torch.long,
+                )
+                yield batch, labels
+
+
 def train_content_classifier(
     image_dir,
     output_path,
     *,
-    epochs=20,
+    validation_dir=None,
+    epochs=5,
     batch_size=128,
     learning_rate=1e-3,
     workers=8,
@@ -240,35 +328,36 @@ def train_content_classifier(
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
 
-    dataset = ContentImageDataset(image_dir, max_writers=max_writers)
-    if validation_fraction > 0 and len(dataset) > 1:
-        train_indices, validation_indices = _stratified_split(
-            dataset.labels, validation_fraction, seed
-        )
-        train_dataset = Subset(dataset, train_indices)
-        validation_dataset = Subset(dataset, validation_indices)
-    else:
-        train_dataset = dataset
-        validation_dataset = None
-
-    pin_memory = device.type == "cuda"
-    common = dict(
+    train_dataset = ContentTrainBatches(
+        image_dir,
         batch_size=batch_size,
-        num_workers=workers,
-        pin_memory=pin_memory,
-        persistent_workers=workers > 0,
+        seed=seed,
+        max_writers=max_writers,
     )
-    train_loader = DataLoader(
-        train_dataset, shuffle=True, **common
-    )
-    validation_loader = (
-        DataLoader(validation_dataset, shuffle=False, **common)
-        if validation_dataset is not None
-        else None
-    )
+    pin_memory = device.type == "cuda"
+    validation_loader = None
+    if validation_dir is not None and validation_fraction > 0:
+        validation_full = ContentImageDataset(validation_dir)
+        if validation_fraction >= 1:
+            validation_dataset = validation_full
+        else:
+            _, validation_indices = _stratified_split(
+                validation_full.labels, validation_fraction, seed
+            )
+            validation_dataset = Subset(
+                validation_full, validation_indices
+            )
+        validation_loader = DataLoader(
+            validation_dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=workers,
+            pin_memory=pin_memory,
+            persistent_workers=workers > 0,
+        )
 
     model = Content_Cls(
-        num_classes=dataset.num_classes,
+        num_classes=train_dataset.num_classes,
         pretrained_backbone=pretrained_backbone,
     ).to(device)
     optimizer = torch.optim.AdamW(
@@ -286,6 +375,13 @@ def train_content_classifier(
     best_accuracy = -1.0
 
     for epoch in range(epochs):
+        train_dataset.set_epoch(epoch)
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=None,
+            num_workers=workers,
+            pin_memory=pin_memory,
+        )
         model.train()
         correct = 0
         total = 0
@@ -341,7 +437,7 @@ def train_content_classifier(
             torch.save(
                 {
                     "state_dict": model.state_dict(),
-                    "num_classes": dataset.num_classes,
+                    "num_classes": train_dataset.num_classes,
                     "image_size": IMAGE_SIZE,
                 },
                 output_path,
@@ -355,10 +451,17 @@ if __name__ == "__main__":
     parser.add_argument(
         "--image-dir",
         type=Path,
+        default=ONLINE_DIR / "online_data" / "train_img",
+        help="Training images; defaults to the training split",
+    )
+    parser.add_argument(
+        "--validation-dir",
+        type=Path,
         default=ONLINE_DIR / "online_data" / "test_img",
+        help="Held-out validation images; defaults to the test split",
     )
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--workers", type=int, default=8)
@@ -375,6 +478,7 @@ if __name__ == "__main__":
     train_content_classifier(
         args.image_dir,
         args.output,
+        validation_dir=args.validation_dir,
         epochs=args.epochs,
         batch_size=args.batch_size,
         learning_rate=args.lr,

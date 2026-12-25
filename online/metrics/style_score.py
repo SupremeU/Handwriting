@@ -97,23 +97,28 @@ def evaluate_style_score(model, data_loader, device=None):
     if device is None:
         device = next(model.parameters()).device
     device = torch.device(device)
+    was_training = model.training
+    model.eval()
     metric = StyleScore()
-    for images, labels in data_loader:
-        images = images.to(device)
-        if images.ndim == 3:
-            images = images.unsqueeze(1)
-        if images.ndim != 4:
-            raise ValueError(
-                f"Expected image shape [B, K, H, W], got {images.shape}"
-            )
-        batch, group_size, height, width = images.shape
-        if group_size == 1:
-            logits = model(images)
-        else:
-            logits = model(
-                images.reshape(batch * group_size, 1, height, width)
-            ).reshape(batch, group_size, -1)
-        metric.update(logits, labels.to(device))
+    try:
+        for images, labels in data_loader:
+            images = images.to(device)
+            if images.ndim == 3:
+                images = images.unsqueeze(1)
+            if images.ndim != 4:
+                raise ValueError(
+                    f"Expected image shape [B, K, H, W], got {images.shape}"
+                )
+            batch, group_size, height, width = images.shape
+            if group_size == 1:
+                logits = model(images)
+            else:
+                logits = model(
+                    images.reshape(batch * group_size, 1, height, width)
+                ).reshape(batch, group_size, -1)
+            metric.update(logits, labels.to(device))
+    finally:
+        model.train(was_training)
     return metric.compute()
 
 
