@@ -19,11 +19,11 @@ def main(options):
     cfg_from_file(options.cfg_file)
     assert_and_infer_cfg()
 
-    dist.init_process_group(backend="nccl")
-    rank = dist.get_rank()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
+    dist.init_process_group(backend="nccl", device_id=device)
+    rank = dist.get_rank()
 
     if rank != 0:
         dist.barrier()

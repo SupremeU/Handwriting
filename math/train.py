@@ -78,7 +78,7 @@ def main(options):
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
-    dist.init_process_group(backend="nccl")
+    dist.init_process_group(backend="nccl", device_id=device)
     rank = dist.get_rank()
 
     logs = [set_log(cfg.train.out_dir) if rank == 0 else None]

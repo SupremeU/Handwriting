@@ -65,11 +65,11 @@ def main(options):
     assert_and_infer_cfg()
     fix_seed(cfg.train.seed)
 
-    dist.init_process_group(backend="nccl")
-    rank = dist.get_rank()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
+    dist.init_process_group(backend="nccl", device_id=device)
+    rank = dist.get_rank()
 
     logs = [set_log(cfg.train.out_dir) if rank == 0 else None]
     dist.broadcast_object_list(logs, src=0)
