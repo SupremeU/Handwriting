@@ -9,7 +9,7 @@ import torch.distributed as dist
 from tqdm import tqdm
 
 from parse_config import assert_and_infer_cfg, cfg, cfg_from_file
-from train import build_model, make_loader
+from train import build_model, load_model_weights, make_loader
 from utils.logger import create_logger, set_log
 from utils.util import coords_render, dxdynp_to_list, to_device, writeCache
 
@@ -38,7 +38,7 @@ def main(options):
     checkpoint = torch.load(
         options.checkpoint, map_location="cpu", weights_only=True
     )
-    model.load_state_dict(checkpoint["model"], strict=True)
+    load_model_weights(model, checkpoint["model"], strict=True)
     model.eval()
 
     if options.sample_size == "all":

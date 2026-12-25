@@ -17,8 +17,23 @@ from utils.logger import create_logger, set_log
 from utils.util import fix_seed
 
 
+LEGACY_GPT_KEYS = {
+    "GPT2.transformer.wte.weight",
+    "GPT2.lm_head.weight",
+}
+
+
 def build_model():
     return SDT_Generator()
+
+
+def load_model_weights(model, state_dict, strict=True):
+    compatible_state = {
+        key: value
+        for key, value in state_dict.items()
+        if key not in LEGACY_GPT_KEYS
+    }
+    return model.load_state_dict(compatible_state, strict=strict)
 
 
 def make_loader(training, batch_size):
@@ -40,7 +55,7 @@ def make_loader(training, batch_size):
 
 def load_training_state(checkpoint_path, model, optimizer, loader_length):
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    model.load_state_dict(checkpoint["model"], strict=True)
+    load_model_weights(model, checkpoint["model"], strict=True)
     optimizer.load_state_dict(checkpoint["optimizer"])
 
     if "batch_offset" in checkpoint:

@@ -1,61 +1,151 @@
 import argparse
-from data_loader.loader import Online_Dataset, test_offline_Style_Dataset, Online_Gen_Dataset
+from pathlib import Path
+
 import torch
-import numpy as np
-import tqdm
-from fastdtw import fastdtw
-from utils.metrics import *
+
+from data_loader.loader import (
+    Online_Dataset,
+    Online_Gen_Dataset,
+    test_offline_Style_Dataset,
+)
+from utils.metrics import fast_norm_len_dtw, get_content_score, get_style_score
+
+
+PROJECT_DIR = Path(__file__).resolve().parent
+DEFAULT_DATA_PATH = PROJECT_DIR / "test_output"
+
+
+def _has_metric_data(root, metric):
+    if metric == "Style_score":
+        sample_dir = root / "sample"
+        return sample_dir.is_dir() and any(sample_dir.glob("*.png"))
+    return (root / "test").is_dir() and (root / "character_dict.pkl").is_file()
+
+
+def _find_metric_root(root, metric):
+    if _has_metric_data(root, metric):
+        return root
+    if metric != "Style_score" and _has_metric_data(root / "log", metric):
+        return root / "log"
+    if metric == "Style_score" and root.name == "log" and _has_metric_data(
+        root.parent, metric
+    ):
+        return root.parent
+    return None
+
+
+def resolve_data_path(data_path, metric):
+    root = Path(data_path).expanduser().resolve()
+    resolved = _find_metric_root(root, metric)
+    if resolved is not None:
+        return resolved
+
+    if root.is_dir():
+        runs = sorted(
+            (path for path in root.iterdir() if path.is_dir()),
+            key=lambda path: path.name,
+            reverse=True,
+        )
+        for run in runs:
+            resolved = _find_metric_root(run, metric)
+            if resolved is not None:
+                return resolved
+
+    raise FileNotFoundError(
+        f"No data for metric {metric!r} under {root}. "
+        "Pass a test_output run directory or its log directory."
+    )
+
+
+def _require_package(module, package, metric):
+    try:
+        return __import__(module)
+    except ImportError as error:
+        raise SystemExit(
+            f"{metric} requires {package}. Install it with: "
+            f"python -m pip install {package}"
+        ) from error
+
 
 def main(opt):
-    if opt.metric == 'DTW':
-        """ set dataloader"""
-        test_dataset = Online_Dataset(opt.data_path)
-        print('loading generated samples, the total amount of samples is', len(test_dataset))
-        test_loader = torch.utils.data.DataLoader(test_dataset,
-                                                batch_size=opt.batchsize,
-                                                shuffle=True,
-                                                sampler=None,
-                                                drop_last=False,
-                                                collate_fn=test_dataset.collate_fn_,
-                                                num_workers=8)
-        DTW = fast_norm_len_dtw(test_loader)
-        print(f"the avg fast_norm_len_dtw is {DTW}")
+    data_path = resolve_data_path(opt.data_path, opt.metric)
 
-    if opt.metric == 'Style_score':
-        test_dataset = test_offline_Style_Dataset(opt.data_path,False)
-        print('num testing images:', len(test_dataset))
-        test_loader = torch.utils.data.DataLoader(test_dataset,
-                                    batch_size=opt.batchsize,
-                                    shuffle=True,
-                                    drop_last=False,
-                                    pin_memory=True,
-                                    num_workers=8)
+    if opt.metric == "DTW":
+        _require_package("lmdb", "lmdb", opt.metric)
+        _require_package("fastdtw", "fastdtw", opt.metric)
+        test_dataset = Online_Dataset(data_path)
+        print(
+            "loading generated samples, the total amount of samples is",
+            len(test_dataset),
+        )
+        test_loader = torch.utils.data.DataLoader(
+            test_dataset,
+            batch_size=opt.batchsize,
+            shuffle=True,
+            sampler=None,
+            drop_last=False,
+            collate_fn=test_dataset.collate_fn_,
+            num_workers=8,
+        )
+        dtw = fast_norm_len_dtw(test_loader)
+        print(f"the avg fast_norm_len_dtw is {dtw}")
+
+    if opt.metric == "Style_score":
+        test_dataset = test_offline_Style_Dataset(data_path, False)
+        print("num testing images:", len(test_dataset))
+        test_loader = torch.utils.data.DataLoader(
+            test_dataset,
+            batch_size=opt.batchsize,
+            shuffle=True,
+            drop_last=False,
+            pin_memory=True,
+            num_workers=8,
+        )
         style_score = get_style_score(test_loader, opt.pretrained_model)
         print(f"the style_score is {style_score}")
-        
-    if opt.metric == 'Content_score':
-        test_dataset = Online_Gen_Dataset(opt.data_path, False)
-        print('num test images: ', len(test_dataset))
-        test_loader = torch.utils.data.DataLoader(test_dataset,
-                                                batch_size=opt.batchsize,
-                                                shuffle=True,
-                                                sampler=None,
-                                                drop_last=False,
-                                                collate_fn=test_dataset.collate_fn_,
-                                                num_workers=8)
+
+    if opt.metric == "Content_score":
+        _require_package("lmdb", "lmdb", opt.metric)
+        test_dataset = Online_Gen_Dataset(data_path, False)
+        print("num test images: ", len(test_dataset))
+        test_loader = torch.utils.data.DataLoader(
+            test_dataset,
+            batch_size=opt.batchsize,
+            shuffle=True,
+            sampler=None,
+            drop_last=False,
+            collate_fn=test_dataset.collate_fn_,
+            num_workers=8,
+        )
         content_score = get_content_score(test_loader, opt.pretrained_model)
         print(f"the content_score is {content_score}")
 
-if __name__ == '__main__':
-    """Parse input arguments"""
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--data_path', type=str, dest='data_path', default='/data/wjp/Handwriting/HAUCH/online/test_output/20251107_140644',
-                        help='dataset path for evaluating the metrics')
-    parser.add_argument('--metric', type=str, default='Style_score', help='the metric to evaluate the generated data, DTW, Style_score or Content_score')
-    parser.add_argument('--batchsize', type=int, default=64)
-    parser.add_argument('--pretrained_model', type=str, default='Chinese_style_iter60k_acc999.pth', help='pre-trained model for calculating Style Score or Content Score')
-    opt = parser.parse_args() 
-    main(opt) 
 
-    # /data/wjp/SDT-master/model_zoo/Chinese_style_iter60k_acc999.pth
-    # /data/wjp/handwritten/SDT-master_graph/model_zoo/Chinese_content_iter30k_acc95.pth
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--data_path",
+        type=str,
+        dest="data_path",
+        default=str(DEFAULT_DATA_PATH),
+        help=(
+            "test_output root, a timestamped run directory, "
+            "or its log directory"
+        ),
+    )
+    parser.add_argument(
+        "--metric",
+        type=str,
+        choices=("DTW", "Style_score", "Content_score"),
+        default="Style_score",
+        help="Metric to evaluate",
+    )
+    parser.add_argument("--batchsize", type=int, default=64)
+    parser.add_argument(
+        "--pretrained_model",
+        type=str,
+        default="Chinese_style_iter60k_acc999.pth",
+        help="Classifier checkpoint used for Style or Content score",
+    )
+    opt = parser.parse_args()
+    main(opt)

@@ -3,11 +3,12 @@ from data_loader.loader import Online_Dataset
 import torch
 import numpy as np
 import tqdm
-from fastdtw import fastdtw
 from models.eval_model import *
 
 def fast_norm_len_dtw(test_loader):
     """start test iterations"""
+    from fastdtw import fastdtw
+
     euclidean = lambda x, y: np.sqrt(sum((x - y) ** 2))
     fast_norm_dtw_len, total_num = 0, 0
 

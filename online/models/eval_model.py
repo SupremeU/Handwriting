@@ -1,7 +1,6 @@
 import torch
 from torch import nn
 import torch.nn.functional as F
-from ptflops import get_model_complexity_info
 
 ### The model used to calculate Style Score 
 class offline_style(nn.Module):

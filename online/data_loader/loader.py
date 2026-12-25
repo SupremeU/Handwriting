@@ -346,7 +346,7 @@ class test_offline_Style_Dataset(Dataset):
             if pot in self.test_path:
                 self.test_path[pot].append(path)
             else:
-                self.test_path[pot] = []
+                self.test_path[pot] = [path]
 
         if self.is_train:
             data_path = self.train_path
