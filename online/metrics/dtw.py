@@ -1,23 +1,3 @@
-"""Dynamic Time Warping for online handwriting trajectories.
-
-The default definition follows the evaluation protocol used by SDT
-(Dai et al., CVPR 2023, Appendix A.1.1):
-
-* compare pen coordinates with the Euclidean point cost;
-* sum costs along the optimal monotonic alignment;
-* normalize each sample by the ground-truth trajectory length;
-* average the per-sample normalized scores.
-
-References:
-
-* Sakoe and Chiba, "Dynamic Programming Algorithm Optimization for
-  Spoken Word Recognition", IEEE TASSP, 1978.
-* Berndt and Clifford, "Using Dynamic Time Warping to Find Patterns in
-  Time Series", KDD Workshop, 1994.
-* Dai et al., "Disentangling Writer and Character Styles for Handwriting
-  Generation", CVPR 2023, Appendix A.1.1.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
