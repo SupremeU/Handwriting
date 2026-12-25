@@ -21,6 +21,7 @@ cfg = AttrDict(
         model_channels=128,
         embedding_dim=128,
         noise_offset=0.0,
+        prediction_type="epsilon",
         channel_mult=[1, 2, 4, 4],
         attention_ds=[8],
         gradient_checkpointing=True,

@@ -44,7 +44,10 @@ def report_timestep_mse(model, loader, diffusion, device, use_bf16):
     valid = meta["is_valid_obj"].to(device, non_blocking=True)
 
     results = {}
-    print("    t  eps_rmse  x0_clip_mae  x0_clip_rmse", flush=True)
+    print(
+        "    t  target_rmse  eps_rmse  x0_clip_mae  x0_clip_rmse",
+        flush=True,
+    )
     for timestep in CHECK_TIMESTEPS:
         seed = cfg.train.seed + timestep
         torch.manual_seed(seed)
@@ -57,20 +60,24 @@ def report_timestep_mse(model, loader, diffusion, device, use_bf16):
         with torch.autocast(
             "cuda", dtype=torch.bfloat16, enabled=use_bf16
         ):
-            predicted_noise = model(
+            model_output = model(
                 noisy_images, timesteps, boxes, classes, valid
             )
-        mse = F.mse_loss(predicted_noise.float(), noise.float()).item()
-        alpha_hat = diffusion.alpha_hat[timestep]
-        predicted_x0 = (
-            noisy_images - (1 - alpha_hat).sqrt() * predicted_noise.float()
-        ) / alpha_hat.sqrt()
-        predicted_x0 = predicted_x0.clamp(-1, 1)
+        target = diffusion.training_target(images, noise, timesteps)
+        target_rmse = F.mse_loss(model_output.float(), target.float()).sqrt().item()
+        predicted_noise = diffusion.to_epsilon(
+            model_output.float(), noisy_images, timesteps
+        )
+        eps_rmse = F.mse_loss(predicted_noise, noise.float()).sqrt().item()
+        predicted_x0 = diffusion.to_x0(
+            model_output.float(), noisy_images, timesteps
+        ).clamp(-1, 1)
         x0_mae = (predicted_x0 - images).abs().mean().item()
         x0_rmse = F.mse_loss(predicted_x0, images).sqrt().item()
-        results[timestep] = mse
+        results[timestep] = target_rmse ** 2
         print(
-            f"t={timestep:3d}  {mse ** 0.5:.6f}  {x0_mae:.6f}      {x0_rmse:.6f}",
+            f"t={timestep:3d}  {target_rmse:.6f}     {eps_rmse:.6f}  "
+            f"{x0_mae:.6f}     {x0_rmse:.6f}",
             flush=True,
         )
     return results
@@ -119,6 +126,7 @@ def main(options):
         device,
         noise_offset=cfg.model.noise_offset,
         sampler_type=options.sampler,
+        prediction_type=cfg.model.prediction_type,
     )
     use_bf16 = cfg.train.precision == "bf16"
 
@@ -136,10 +144,14 @@ def main(options):
 
     sampling_steps = options.steps or cfg.test.validation_sampling_steps
     logger.info(
-        "Sampling with %s, steps=%d, clamp_x0=%s",
+        "Sampling with %s, prediction=%s, steps=%d, clamp_x0=%s, "
+        "init=%s, start_timestep=%s",
         options.sampler,
+        cfg.model.prediction_type,
         sampling_steps,
         options.clamp_x0,
+        options.init_mode,
+        options.start_timestep,
     )
 
     batches = islice(loader, num_batches)
@@ -165,6 +177,8 @@ def main(options):
                 valid,
                 sampling_steps=sampling_steps,
                 clamp_x0=options.clamp_x0,
+                start_timestep=options.start_timestep,
+                init_mode=options.init_mode,
                 trace=options.trace_sampling,
             )
 
@@ -200,7 +214,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--timestep-mse",
         action="store_true",
-        help="Print noise-prediction MSE at fixed timesteps instead of generating images",
+        help="Print fixed-timestep target and x0 errors instead of generating images",
     )
     parser.add_argument(
         "--sampler",
@@ -223,5 +237,17 @@ if __name__ == "__main__":
         "--trace-sampling",
         action="store_true",
         help="Print latent statistics after each reverse step",
+    )
+    parser.add_argument(
+        "--init-mode",
+        choices=("random", "white"),
+        default="random",
+        help="Initial latent distribution (default: random Gaussian noise)",
+    )
+    parser.add_argument(
+        "--start-timestep",
+        type=int,
+        default=None,
+        help="Start reverse sampling at the first scheduler step <= this timestep",
     )
     main(parser.parse_args())

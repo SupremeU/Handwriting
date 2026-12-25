@@ -54,10 +54,13 @@ class Trainer:
         with torch.autocast(
             "cuda", dtype=torch.bfloat16, enabled=self.use_bf16
         ):
-            predicted_noise = self.model(
+            prediction = self.model(
                 noisy_images, timesteps, boxes, classes, valid
             )
-            loss = F.mse_loss(predicted_noise, noise)
+            target = self.diffusion.training_target(
+                images, noise, timesteps
+            )
+            loss = F.mse_loss(prediction, target)
 
         (loss * loss_scale).backward()
         return loss.detach()

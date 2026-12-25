@@ -140,9 +140,14 @@ def main(options):
         "Model parameters: %s",
         f"{sum(parameter.numel() for parameter in model.parameters()):,}",
     )
+    logger.info("Prediction type: %s", cfg.model.prediction_type)
 
     trainer = Trainer(
-        diffusion=Diffusion(device, noise_offset=cfg.model.noise_offset),
+        diffusion=Diffusion(
+            device,
+            noise_offset=cfg.model.noise_offset,
+            prediction_type=cfg.model.prediction_type,
+        ),
         model=model,
         optimizer=optimizer,
         train_loader=train_loader,
