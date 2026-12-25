@@ -40,8 +40,12 @@ def fast_norm_len_dtw(test_loader):
 
 def get_style_score(test_loader, pretrained_model):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dataset = test_loader.dataset
+    num_classes = getattr(
+        dataset, "num_class", getattr(dataset, "num_classes", None)
+    )
     model = build_style_classifier(
-        test_loader.dataset.num_class,
+        num_classes,
         pretrained_model=pretrained_model,
         device=device,
     )
@@ -50,8 +54,10 @@ def get_style_score(test_loader, pretrained_model):
 
 def get_content_score(test_loader, pretrained_model):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dataset = test_loader.dataset
+    num_classes = getattr(dataset, "num_classes", None)
     model = build_content_classifier(
-        len(test_loader.dataset.char_dict),
+        num_classes,
         pretrained_model=pretrained_model,
         device=device,
     )

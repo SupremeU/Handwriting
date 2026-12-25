@@ -5,10 +5,10 @@ import torch
 
 from data_loader.loader import (
     Online_Dataset,
-    Online_Gen_Dataset,
     test_offline_Style_Dataset,
 )
 from metrics.content_score import (
+    GeneratedContentImageDataset,
     build_content_classifier,
     evaluate_content_score,
 )
@@ -24,18 +24,20 @@ DEFAULT_DATA_PATH = PROJECT_DIR / "test_output"
 
 
 def _has_metric_data(root, metric):
-    if metric == "Style_score":
-        sample_dir = root / "sample"
-        return sample_dir.is_dir() and any(sample_dir.glob("*.png"))
-    return (root / "test").is_dir() and (root / "character_dict.pkl").is_file()
+    if metric == "DTW":
+        return (root / "test").is_dir() and (
+            root / "character_dict.pkl"
+        ).is_file()
+    sample_dir = root / "sample"
+    return sample_dir.is_dir() and any(sample_dir.glob("*.png"))
 
 
 def _find_metric_root(root, metric):
     if _has_metric_data(root, metric):
         return root
-    if metric != "Style_score" and _has_metric_data(root / "log", metric):
+    if metric == "DTW" and _has_metric_data(root / "log", metric):
         return root / "log"
-    if metric == "Style_score" and root.name == "log" and _has_metric_data(
+    if metric != "DTW" and root.name == "log" and _has_metric_data(
         root.parent, metric
     ):
         return root.parent
@@ -78,6 +80,16 @@ def _require_package(module, package, metric):
 def main(opt):
     data_path = resolve_data_path(opt.data_path, opt.metric)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if opt.pretrained_model is None and opt.metric in (
+        "Style_score",
+        "Content_score",
+    ):
+        model_name = (
+            "style_score.pth"
+            if opt.metric == "Style_score"
+            else "content_score.pth"
+        )
+        opt.pretrained_model = PROJECT_DIR / "model_zoo" / model_name
 
     if opt.metric == "DTW":
         _require_package("lmdb", "lmdb", opt.metric)
@@ -118,20 +130,21 @@ def main(opt):
         print(f"the style_score is {style_score}")
 
     if opt.metric == "Content_score":
-        _require_package("lmdb", "lmdb", opt.metric)
-        test_dataset = Online_Gen_Dataset(data_path, False)
+        test_dataset = GeneratedContentImageDataset(
+            data_path / "sample",
+            opt.character_file,
+        )
         print("num test images: ", len(test_dataset))
         test_loader = torch.utils.data.DataLoader(
             test_dataset,
             batch_size=opt.batchsize,
-            shuffle=True,
-            sampler=None,
+            shuffle=False,
             drop_last=False,
-            collate_fn=test_dataset.collate_fn_,
+            pin_memory=True,
             num_workers=8,
         )
         model = build_content_classifier(
-            len(test_dataset.char_dict),
+            test_dataset.num_classes,
             pretrained_model=opt.pretrained_model,
             device=device,
         )
@@ -158,12 +171,21 @@ if __name__ == "__main__":
         default="Style_score",
         help="Metric to evaluate",
     )
-    parser.add_argument("--batchsize", type=int, default=64)
+    parser.add_argument("--batchsize", type=int, default=16)
     parser.add_argument(
         "--pretrained_model",
         type=str,
-        default="Chinese_style_iter60k_acc999.pth",
-        help="Classifier checkpoint used for Style or Content score",
+        default=None,
+        help=(
+            "Classifier checkpoint used for Style or Content score; "
+            "defaults to model_zoo/<metric>.pth"
+        ),
+    )
+    parser.add_argument(
+        "--character_file",
+        type=Path,
+        default=PROJECT_DIR / "online_data" / "character.pkl",
+        help="Character list used by Content_score",
     )
     opt = parser.parse_args()
     main(opt)

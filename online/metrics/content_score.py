@@ -1,10 +1,65 @@
-import torch
+import argparse
+import pickle
+import random
+from pathlib import Path
 
-from models.eval_model import Character_Net
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from torch import nn
+from torch.utils.data import DataLoader, Dataset, IterableDataset
+from torchvision import models, transforms
+from tqdm import tqdm
+
+
+IMAGE_SIZE = 64
+IMAGE_TRANSFORM = transforms.Compose(
+    [
+        transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+        transforms.ToTensor(),
+        transforms.Normalize((0.5,), (0.5,)),
+    ]
+)
+
+
+def _build_resnet18(num_classes):
+    model = models.resnet18(weights=None)
+    model.conv1 = nn.Conv2d(
+        1, 64, kernel_size=3, stride=1, padding=1, bias=False
+    )
+    model.maxpool = nn.Identity()
+    model.fc = nn.Linear(model.fc.in_features, num_classes)
+    return model
+
+
+def _load_checkpoint(model, path):
+    state = torch.load(path, map_location="cpu")
+    if isinstance(state, dict) and "state_dict" in state:
+        expected = state.get("num_classes")
+        if expected is not None and expected != model.fc.out_features:
+            raise ValueError(
+                f"Checkpoint expects {expected} classes, "
+                f"model has {model.fc.out_features}"
+            )
+        state = state["state_dict"]
+    model.load_state_dict(state)
+
+
+def build_content_classifier(
+    num_classes, pretrained_model="", device=None
+):
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device)
+    model = _build_resnet18(num_classes).to(device)
+    if pretrained_model:
+        _load_checkpoint(model, pretrained_model)
+    return model.eval()
 
 
 class ContentScore:
-    """Character-classification accuracy for online handwriting trajectories."""
+    """Character-classification accuracy for rendered handwriting images."""
 
     def __init__(self):
         self.reset()
@@ -20,36 +75,272 @@ class ContentScore:
         self.total += targets.numel()
 
     def compute(self):
-        if self.total == 0:
-            return 0.0
-        return self.correct / self.total
-
-
-def build_content_classifier(num_class, pretrained_model="", device=None):
-    device = torch.device(
-        device or ("cuda" if torch.cuda.is_available() else "cpu")
-    )
-    model = Character_Net(nclass=num_class).to(device)
-    if pretrained_model:
-        state = torch.load(pretrained_model, map_location="cpu")
-        if isinstance(state, dict) and "state_dict" in state:
-            state = state["state_dict"]
-        model.load_state_dict(state)
-    return model.eval()
+        return self.correct / self.total if self.total else 0.0
 
 
 @torch.no_grad()
 def evaluate_content_score(model, data_loader, device=None):
-    device = torch.device(
-        device or next(model.parameters()).device
-    )
+    if device is None:
+        device = next(model.parameters()).device
+    device = torch.device(device)
     metric = ContentScore()
-    for data in data_loader:
-        coords = data["coords"].to(device)
-        if coords.ndim == 3 and coords.shape[-1] == 5:
-            coords = coords.transpose(1, 2)
-        lengths = data["coords_len"].to(device).long().reshape(-1)
-        targets = data["character_id"].to(device).reshape(-1)
-        logits = model(coords, lengths)
-        metric.update(logits, targets)
+    for images, labels in data_loader:
+        images = images.to(device)
+        if images.ndim == 3:
+            images = images.unsqueeze(1)
+        logits = model(images)
+        metric.update(logits, labels.to(device))
     return metric.compute()
+
+
+def load_characters(path):
+    with Path(path).open("rb") as file:
+        characters = pickle.load(file)
+    if isinstance(characters, str):
+        return list(characters)
+    if isinstance(characters, dict):
+        return list(characters)
+    return list(characters)
+
+
+class GeneratedContentImageDataset(Dataset):
+    def __init__(self, image_dir, character_file):
+        self.characters = load_characters(character_file)
+        self.char_to_id = {
+            character: index
+            for index, character in enumerate(self.characters)
+        }
+        self.samples = []
+        for path in sorted(Path(image_dir).glob("*.png")):
+            parts = path.stem.split("_", 1)
+            if len(parts) != 2:
+                continue
+            character = parts[1]
+            if character not in self.char_to_id:
+                continue
+            self.samples.append((path, self.char_to_id[character]))
+        if not self.samples:
+            raise FileNotFoundError(
+                f"No labeled generated images found under {image_dir}"
+            )
+        self.num_classes = len(self.characters)
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        path, label = self.samples[index]
+        with Image.open(path) as image:
+            image = IMAGE_TRANSFORM(image.convert("L"))
+        return image, label
+
+
+class ContentTrainBatches(IterableDataset):
+    def __init__(
+        self,
+        image_dir,
+        character_file,
+        *,
+        batch_size=128,
+        seed=1001,
+        max_writers=None,
+    ):
+        self.paths = sorted(
+            Path(image_dir).glob("*.pkl"),
+            key=lambda path: int(path.stem),
+        )
+        if max_writers is not None:
+            self.paths = self.paths[:max_writers]
+        if not self.paths:
+            raise FileNotFoundError(
+                f"No writer pkl files found under {image_dir}"
+            )
+        self.characters = load_characters(character_file)
+        self.char_to_id = {
+            character: index
+            for index, character in enumerate(self.characters)
+        }
+        self.batch_size = batch_size
+        self.seed = seed
+        self.epoch = 0
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+    def __iter__(self):
+        worker_info = torch.utils.data.get_worker_info()
+        if worker_info is None:
+            worker_id = 0
+            worker_count = 1
+        else:
+            worker_id = worker_info.id
+            worker_count = worker_info.num_workers
+
+        paths = self.paths[worker_id::worker_count]
+        rng = random.Random(
+            self.seed + self.epoch * 100003 + worker_id * 97
+        )
+        rng.shuffle(paths)
+
+        for path in paths:
+            with path.open("rb") as file:
+                images = pickle.load(file)
+            samples = [
+                (
+                    np.asarray(array, dtype=np.uint8),
+                    self.char_to_id[character],
+                )
+                for character, array in images.items()
+                if character in self.char_to_id
+            ]
+            rng.shuffle(samples)
+            for start in range(0, len(samples), self.batch_size):
+                chunk = samples[start:start + self.batch_size]
+                stacked = np.stack(
+                    [array for array, _ in chunk], axis=0
+                )
+                if stacked.shape[1:] != (IMAGE_SIZE, IMAGE_SIZE):
+                    raise ValueError(
+                        f"Expected 64x64 images in {path}, "
+                        f"got {stacked.shape[1:]}"
+                    )
+                batch = (
+                    torch.from_numpy(stacked)
+                    .float()
+                    .unsqueeze(1)
+                    .div_(127.5)
+                    .sub_(1.0)
+                )
+                labels = torch.tensor(
+                    [label for _, label in chunk],
+                    dtype=torch.long,
+                )
+                yield batch, labels
+
+
+def train_content_classifier(
+    image_dir,
+    character_file,
+    output_path,
+    *,
+    epochs=5,
+    batch_size=128,
+    learning_rate=1e-3,
+    workers=8,
+    seed=1001,
+    device=None,
+    max_writers=None,
+):
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device)
+
+    dataset = ContentTrainBatches(
+        image_dir,
+        character_file,
+        batch_size=batch_size,
+        seed=seed,
+        max_writers=max_writers,
+    )
+    model = _build_resnet18(len(dataset.characters)).to(device)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=learning_rate, weight_decay=1e-4
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(epochs, 1)
+    )
+    use_amp = (
+        device.type == "cuda" and torch.cuda.is_bf16_supported()
+    )
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    for epoch in range(epochs):
+        dataset.set_epoch(epoch)
+        loader = DataLoader(
+            dataset,
+            batch_size=None,
+            num_workers=workers,
+            pin_memory=device.type == "cuda",
+        )
+        model.train()
+        correct = 0
+        total = 0
+        total_loss = 0.0
+        progress = tqdm(
+            loader,
+            desc=f"Content {epoch + 1}/{epochs}",
+            dynamic_ncols=True,
+        )
+        for images, labels in progress:
+            images = images.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(
+                "cuda",
+                dtype=torch.bfloat16,
+                enabled=use_amp,
+            ):
+                logits = model(images)
+                loss = F.cross_entropy(logits, labels)
+            loss.backward()
+            optimizer.step()
+
+            total_loss += loss.item() * labels.numel()
+            correct += (
+                logits.argmax(dim=1) == labels
+            ).sum().item()
+            total += labels.numel()
+            progress.set_postfix(
+                loss=f"{loss.item():.4f}",
+                acc=f"{correct / max(total, 1):.4f}",
+            )
+        scheduler.step()
+        print(
+            f"epoch={epoch + 1} "
+            f"loss={total_loss / max(total, 1):.4f} "
+            f"acc={correct / max(total, 1):.4f}",
+            flush=True,
+        )
+
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "num_classes": len(dataset.characters),
+            "image_size": IMAGE_SIZE,
+        },
+        output_path,
+    )
+    return output_path
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--image-dir", required=True, type=Path)
+    parser.add_argument("--character-file", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=1001)
+    parser.add_argument("--max-writers", type=int, default=None)
+    parser.add_argument("--device", default=None)
+    args = parser.parse_args()
+    train_content_classifier(
+        args.image_dir,
+        args.character_file,
+        args.output,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.lr,
+        workers=args.workers,
+        seed=args.seed,
+        device=args.device,
+        max_writers=args.max_writers,
+    )

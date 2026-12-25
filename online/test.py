@@ -94,10 +94,10 @@ def main(options):
                 image = coords_render(
                     prediction,
                     split=True,
-                    width=48,
-                    height=48,
+                    width=64,
+                    height=64,
                     thickness=1,
-                ).resize((113, 113))
+                )
                 filename = (
                     f"{data['writer_id'][index].item()}_"
                     f"{data['char'][index]}.png"

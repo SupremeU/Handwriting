@@ -1,10 +1,60 @@
-import torch
+import argparse
+import pickle
+from pathlib import Path
 
-from models.eval_model import offline_style
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.utils.data import DataLoader, Dataset, random_split
+from torchvision import models
+from tqdm import tqdm
+
+
+IMAGE_SIZE = 64
+
+
+def _build_resnet18(num_classes):
+    model = models.resnet18(weights=None)
+    model.conv1 = nn.Conv2d(
+        1, 64, kernel_size=3, stride=1, padding=1, bias=False
+    )
+    model.maxpool = nn.Identity()
+    model.fc = nn.Linear(model.fc.in_features, num_classes)
+    return model
+
+
+def _normalize(images):
+    return images.to(torch.float32) / 127.5 - 1.0
+
+
+def _load_checkpoint(model, path):
+    state = torch.load(path, map_location="cpu")
+    if isinstance(state, dict) and "state_dict" in state:
+        expected = state.get("num_classes")
+        if expected is not None and expected != model.fc.out_features:
+            raise ValueError(
+                f"Checkpoint expects {expected} writers, "
+                f"model has {model.fc.out_features}"
+            )
+        state = state["state_dict"]
+    model.load_state_dict(state)
+
+
+def build_style_classifier(
+    num_classes, pretrained_model="", device=None
+):
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device)
+    model = _build_resnet18(num_classes).to(device)
+    if pretrained_model:
+        _load_checkpoint(model, pretrained_model)
+    return model.eval()
 
 
 class StyleScore:
-    """Writer-classification accuracy for groups of reference images."""
+    """Writer-classification accuracy for groups of handwriting images."""
 
     def __init__(self):
         self.reset()
@@ -22,31 +72,244 @@ class StyleScore:
         self.total += targets.numel()
 
     def compute(self):
-        if self.total == 0:
-            return 0.0
-        return self.correct / self.total
-
-
-def build_style_classifier(num_class, pretrained_model="", device=None):
-    device = torch.device(
-        device or ("cuda" if torch.cuda.is_available() else "cpu")
-    )
-    model = offline_style(num_class=num_class).to(device)
-    if pretrained_model:
-        state = torch.load(pretrained_model, map_location="cpu")
-        if isinstance(state, dict) and "state_dict" in state:
-            state = state["state_dict"]
-        model.load_state_dict(state)
-    return model.eval()
+        return self.correct / self.total if self.total else 0.0
 
 
 @torch.no_grad()
 def evaluate_style_score(model, data_loader, device=None):
-    device = torch.device(
-        device or next(model.parameters()).device
-    )
+    if device is None:
+        device = next(model.parameters()).device
+    device = torch.device(device)
     metric = StyleScore()
     for images, labels in data_loader:
-        logits = model(images.to(device))
+        images = images.to(device)
+        if images.ndim == 3:
+            images = images.unsqueeze(1)
+        if images.ndim != 4:
+            raise ValueError(
+                f"Expected image shape [B, K, H, W], got {images.shape}"
+            )
+        batch, group_size, height, width = images.shape
+        if group_size == 1:
+            logits = model(images)
+        else:
+            logits = model(
+                images.reshape(batch * group_size, 1, height, width)
+            ).reshape(batch, group_size, -1)
         metric.update(logits, labels.to(device))
     return metric.compute()
+
+
+class StyleImageDataset(Dataset):
+    def __init__(
+        self,
+        image_dir,
+        *,
+        max_writers=None,
+        max_samples=None,
+    ):
+        paths = sorted(
+            Path(image_dir).glob("*.pkl"),
+            key=lambda path: int(path.stem),
+        )
+        if max_writers is not None:
+            paths = paths[:max_writers]
+        if not paths:
+            raise FileNotFoundError(
+                f"No writer pkl files found under {image_dir}"
+            )
+
+        self.images = []
+        self.labels = []
+        for path in paths:
+            writer_id = int(path.stem)
+            with path.open("rb") as file:
+                images = pickle.load(file)
+            for array in images.values():
+                array = np.asarray(array, dtype=np.uint8)
+                if array.shape != (IMAGE_SIZE, IMAGE_SIZE):
+                    raise ValueError(
+                        f"Expected 64x64 image in {path}, got {array.shape}"
+                    )
+                self.images.append(array)
+                self.labels.append(writer_id)
+                if max_samples is not None and len(self.images) >= max_samples:
+                    break
+            if max_samples is not None and len(self.images) >= max_samples:
+                break
+
+        self.num_classes = max(self.labels) + 1
+
+    def __len__(self):
+        return len(self.images)
+
+    def __getitem__(self, index):
+        image = torch.from_numpy(self.images[index]).float().unsqueeze(0)
+        image = _normalize(image)
+        label = torch.tensor(self.labels[index], dtype=torch.long)
+        return image, label
+
+
+def train_style_classifier(
+    image_dir,
+    output_path,
+    *,
+    epochs=30,
+    batch_size=128,
+    learning_rate=1e-3,
+    workers=8,
+    validation_fraction=0.05,
+    seed=1001,
+    device=None,
+    max_writers=None,
+    max_samples=None,
+):
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device)
+
+    dataset = StyleImageDataset(
+        image_dir,
+        max_writers=max_writers,
+        max_samples=max_samples,
+    )
+    if validation_fraction > 0 and len(dataset) > 1:
+        validation_size = max(1, int(len(dataset) * validation_fraction))
+        train_size = len(dataset) - validation_size
+        generator = torch.Generator().manual_seed(seed)
+        train_dataset, validation_dataset = random_split(
+            dataset,
+            [train_size, validation_size],
+            generator=generator,
+        )
+    else:
+        train_dataset = dataset
+        validation_dataset = None
+
+    pin_memory = device.type == "cuda"
+    common = dict(
+        batch_size=batch_size,
+        num_workers=workers,
+        pin_memory=pin_memory,
+        persistent_workers=workers > 0,
+    )
+    train_loader = DataLoader(
+        train_dataset, shuffle=True, **common
+    )
+    validation_loader = (
+        DataLoader(validation_dataset, shuffle=False, **common)
+        if validation_dataset is not None
+        else None
+    )
+
+    model = _build_resnet18(dataset.num_classes).to(device)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=learning_rate, weight_decay=1e-4
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(epochs, 1)
+    )
+    use_amp = (
+        device.type == "cuda" and torch.cuda.is_bf16_supported()
+    )
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    best_accuracy = -1.0
+
+    for epoch in range(epochs):
+        model.train()
+        train_correct = 0
+        train_total = 0
+        train_loss = 0.0
+        progress = tqdm(
+            train_loader,
+            desc=f"Style {epoch + 1}/{epochs}",
+            dynamic_ncols=True,
+        )
+        for images, labels in progress:
+            images = images.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(
+                "cuda",
+                dtype=torch.bfloat16,
+                enabled=use_amp,
+            ):
+                logits = model(images)
+                loss = F.cross_entropy(logits, labels)
+            loss.backward()
+            optimizer.step()
+
+            train_loss += loss.item() * labels.numel()
+            train_correct += (
+                logits.argmax(dim=1) == labels
+            ).sum().item()
+            train_total += labels.numel()
+            progress.set_postfix(
+                loss=f"{loss.item():.4f}",
+                acc=f"{train_correct / train_total:.4f}",
+            )
+        scheduler.step()
+
+        validation_accuracy = None
+        if validation_loader is not None:
+            validation_accuracy = evaluate_style_score(
+                model, validation_loader, device
+            )
+            score = validation_accuracy
+        else:
+            score = train_correct / max(train_total, 1)
+
+        print(
+            f"epoch={epoch + 1} "
+            f"train_loss={train_loss / max(train_total, 1):.4f} "
+            f"train_acc={train_correct / max(train_total, 1):.4f} "
+            f"val_acc={validation_accuracy}",
+            flush=True,
+        )
+        if score >= best_accuracy:
+            best_accuracy = score
+            torch.save(
+                {
+                    "state_dict": model.state_dict(),
+                    "num_classes": dataset.num_classes,
+                    "image_size": IMAGE_SIZE,
+                },
+                output_path,
+            )
+
+    return best_accuracy
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--image-dir", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--validation-fraction", type=float, default=0.05)
+    parser.add_argument("--seed", type=int, default=1001)
+    parser.add_argument("--max-writers", type=int, default=None)
+    parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--device", default=None)
+    args = parser.parse_args()
+    train_style_classifier(
+        args.image_dir,
+        args.output,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.lr,
+        workers=args.workers,
+        validation_fraction=args.validation_fraction,
+        seed=args.seed,
+        device=args.device,
+        max_writers=args.max_writers,
+        max_samples=args.max_samples,
+    )
