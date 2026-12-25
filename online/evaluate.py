@@ -8,7 +8,15 @@ from data_loader.loader import (
     Online_Gen_Dataset,
     test_offline_Style_Dataset,
 )
-from utils.metrics import fast_norm_len_dtw, get_content_score, get_style_score
+from metrics.content_score import (
+    build_content_classifier,
+    evaluate_content_score,
+)
+from metrics.style_score import (
+    build_style_classifier,
+    evaluate_style_score,
+)
+from utils.metrics import fast_norm_len_dtw
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -69,6 +77,7 @@ def _require_package(module, package, metric):
 
 def main(opt):
     data_path = resolve_data_path(opt.data_path, opt.metric)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     if opt.metric == "DTW":
         _require_package("lmdb", "lmdb", opt.metric)
@@ -100,7 +109,12 @@ def main(opt):
             pin_memory=True,
             num_workers=8,
         )
-        style_score = get_style_score(test_loader, opt.pretrained_model)
+        model = build_style_classifier(
+            test_dataset.num_class,
+            pretrained_model=opt.pretrained_model,
+            device=device,
+        )
+        style_score = evaluate_style_score(model, test_loader, device)
         print(f"the style_score is {style_score}")
 
     if opt.metric == "Content_score":
@@ -116,7 +130,12 @@ def main(opt):
             collate_fn=test_dataset.collate_fn_,
             num_workers=8,
         )
-        content_score = get_content_score(test_loader, opt.pretrained_model)
+        model = build_content_classifier(
+            len(test_dataset.char_dict),
+            pretrained_model=opt.pretrained_model,
+            device=device,
+        )
+        content_score = evaluate_content_score(model, test_loader, device)
         print(f"the content_score is {content_score}")
 
 
