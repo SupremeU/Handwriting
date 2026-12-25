@@ -4,6 +4,7 @@ from itertools import islice
 
 import torch
 import torch.distributed as dist
+from PIL import Image
 from tqdm import tqdm
 
 from models.diffusion import Diffusion
@@ -11,6 +12,19 @@ from parse_config import assert_and_infer_cfg, cfg, cfg_from_file
 from train import build_model, load_vae, make_loader
 from utils.logger import create_logger, set_log
 from utils.util import reNormalize_img, save_images, to_device
+
+
+def save_tensor_image(image, path):
+    array = (
+        (image.detach().cpu().clamp(0, 1) * 255)
+        .round()
+        .to(torch.uint8)
+    )
+    if array.ndim == 3 and array.shape[0] == 1:
+        array = array[0]
+    elif array.ndim == 3 and array.shape[0] == 3:
+        array = array.permute(1, 2, 0)
+    Image.fromarray(array.numpy()).save(path)
 
 
 @torch.no_grad()
@@ -41,9 +55,18 @@ def main(options):
 
     diffusion = Diffusion(device, noise_offset=cfg.model.noise_offset)
     use_bf16 = cfg.train.precision == "bf16"
+    fake_dir = os.path.join(logs["sample"], "fake")
+    gt_dir = os.path.join(logs["sample"], "gt")
+    os.makedirs(fake_dir, exist_ok=True)
+    os.makedirs(gt_dir, exist_ok=True)
 
-    batches = islice(loader, cfg.test.validation_batches)
-    for data in tqdm(batches, total=cfg.test.validation_batches, desc="Testing"):
+    num_batches = (
+        options.batches
+        if options.batches is not None
+        else cfg.test.validation_batches
+    )
+    batches = islice(loader, num_batches)
+    for data in tqdm(batches, total=num_batches, desc="Testing"):
         data = to_device(data, device)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             predictions = diffusion.sample(
@@ -65,6 +88,14 @@ def main(options):
                 os.path.join(logs["sample"], filename),
                 originals=targets[index].unsqueeze(0),
             )
+            save_tensor_image(
+                prediction,
+                os.path.join(fake_dir, filename),
+            )
+            save_tensor_image(
+                targets[index],
+                os.path.join(gt_dir, filename),
+            )
 
     logger.info("Saved samples to %s", logs["sample"])
     dist.barrier()
@@ -75,4 +106,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cfg", dest="cfg_file", default="configs/IAM64_scratch.yml")
     parser.add_argument("--checkpoint", required=True)
+    parser.add_argument(
+        "--batches",
+        type=int,
+        default=None,
+        help="Number of test batches to generate",
+    )
     main(parser.parse_args())

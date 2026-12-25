@@ -23,8 +23,16 @@ import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset, Subset
 
-from metric.inception import InceptionV3
-from metric.swd import swd
+try:
+    from .inception import InceptionV3
+    from .swd import swd
+    from .style_score import build_style_classifier, compute_style_score
+    from .content_score import build_content_classifier, compute_content_score
+except ImportError:
+    from inception import InceptionV3
+    from swd import swd
+    from style_score import build_style_classifier, compute_style_score
+    from content_score import build_content_classifier, compute_content_score
 
 
 IMAGE_EXTENSIONS = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
@@ -32,13 +40,25 @@ IMAGE_EXTENSIONS = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 
 def parse_args() -> argparse.Namespace:
     metric_dir = Path(__file__).resolve().parent
+    offline_dir = metric_dir.parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--real", type=Path, default=metric_dir / "gt")
     parser.add_argument("--fake", type=Path, default=metric_dir / "fake")
     parser.add_argument(
         "--metrics",
         nargs="+",
-        choices=("fid", "swd", "is", "ssim", "rmse", "lpips", "geom", "all"),
+        choices=(
+            "fid",
+            "swd",
+            "is",
+            "ssim",
+            "rmse",
+            "lpips",
+            "geom",
+            "style",
+            "content",
+            "all",
+        ),
         default=("fid", "swd"),
         help="Metrics to compute (default: fid swd).",
     )
@@ -56,6 +76,17 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--swd-batch-size", type=int, default=64)
     parser.add_argument("--swd-projections", type=int, default=512)
+    parser.add_argument(
+        "--style-model",
+        type=Path,
+        default=offline_dir / "model_zoo" / "style_score.pth",
+    )
+    parser.add_argument(
+        "--content-model",
+        type=Path,
+        default=offline_dir / "model_zoo" / "content_score.pth",
+    )
+    parser.add_argument("--style-images", type=int, default=5)
     parser.add_argument("--output-json", type=Path, default=None)
     return parser.parse_args()
 
@@ -395,12 +426,30 @@ def main() -> int:
 
     metrics = list(args.metrics)
     if "all" in metrics:
-        metrics = ["fid", "swd", "is", "ssim", "rmse", "lpips", "geom"]
+        metrics = [
+            "fid",
+            "swd",
+            "is",
+            "ssim",
+            "rmse",
+            "lpips",
+            "geom",
+            "style",
+            "content",
+        ]
     metrics = list(dict.fromkeys(metrics))
+    real_metrics = {"fid", "swd", "ssim", "rmse", "lpips", "geom"}
+    needs_real = any(name in real_metrics for name in metrics)
 
     try:
         device = resolve_device(args.device)
-        real_files = select_files(image_files(args.real), args.max_images, args.seed)
+        real_files = (
+            select_files(
+                image_files(args.real), args.max_images, args.seed
+            )
+            if needs_real
+            else []
+        )
         fake_files = select_files(image_files(args.fake), args.max_images, args.seed + 1)
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -424,6 +473,7 @@ def main() -> int:
             "swd_batch_size": args.swd_batch_size,
             "inception_score_splits": args.is_splits,
             "lpips_network": args.lpips_net,
+            "style_images": args.style_images,
         },
         "metrics": {},
     }
@@ -443,6 +493,31 @@ def main() -> int:
                 value = compute_lpips(real_files, fake_files, args, device)
             elif name == "geom":
                 value = compute_geometry_score(real_files, fake_files, args.seed)
+            elif name == "style":
+                model = build_style_classifier(
+                    num_classes=60,
+                    pretrained_model=args.style_model,
+                    device=device,
+                )
+                value = compute_style_score(
+                    fake_files,
+                    model,
+                    device,
+                    style_images=args.style_images,
+                )
+            elif name == "content":
+                model = build_content_classifier(
+                    num_classes=3755,
+                    pretrained_model=args.content_model,
+                    device=device,
+                )
+                value = compute_content_score(
+                    fake_files,
+                    model,
+                    device,
+                    batch_size=args.batch_size,
+                    num_workers=args.num_workers,
+                )
             else:
                 raise AssertionError(name)
             results["metrics"][name] = value
