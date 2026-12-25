@@ -20,5 +20,4 @@ offline/vae_output/
 math/formula_dataset/
 offline/offline_data/
 online/online_data/
-online/online_data_math/
 Datasets.tar.gz
