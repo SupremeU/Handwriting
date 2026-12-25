@@ -44,6 +44,7 @@ def report_timestep_mse(model, loader, diffusion, device, use_bf16):
     valid = meta["is_valid_obj"].to(device, non_blocking=True)
 
     results = {}
+    print("    t  eps_rmse  x0_clip_mae  x0_clip_rmse", flush=True)
     for timestep in CHECK_TIMESTEPS:
         seed = cfg.train.seed + timestep
         torch.manual_seed(seed)
@@ -60,8 +61,18 @@ def report_timestep_mse(model, loader, diffusion, device, use_bf16):
                 noisy_images, timesteps, boxes, classes, valid
             )
         mse = F.mse_loss(predicted_noise.float(), noise.float()).item()
+        alpha_hat = diffusion.alpha_hat[timestep]
+        predicted_x0 = (
+            noisy_images - (1 - alpha_hat).sqrt() * predicted_noise.float()
+        ) / alpha_hat.sqrt()
+        predicted_x0 = predicted_x0.clamp(-1, 1)
+        x0_mae = (predicted_x0 - images).abs().mean().item()
+        x0_rmse = F.mse_loss(predicted_x0, images).sqrt().item()
         results[timestep] = mse
-        print(f"t={timestep:3d}  mse={mse:.6f}", flush=True)
+        print(
+            f"t={timestep:3d}  {mse ** 0.5:.6f}  {x0_mae:.6f}      {x0_rmse:.6f}",
+            flush=True,
+        )
     return results
 
 
@@ -71,11 +82,11 @@ def main(options):
     assert_and_infer_cfg()
     fix_seed(cfg.train.seed)
 
-    dist.init_process_group(backend="nccl")
-    rank = dist.get_rank()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
+    dist.init_process_group(backend="nccl")
+    rank = dist.get_rank()
 
     if rank != 0:
         dist.barrier()
@@ -104,7 +115,11 @@ def main(options):
     model.load_state_dict(checkpoint["model"], strict=True)
     model.eval()
 
-    diffusion = Diffusion(device, noise_offset=cfg.model.noise_offset)
+    diffusion = Diffusion(
+        device,
+        noise_offset=cfg.model.noise_offset,
+        sampler_type=options.sampler,
+    )
     use_bf16 = cfg.train.precision == "bf16"
 
     if options.timestep_mse:
@@ -118,6 +133,14 @@ def main(options):
         dist.barrier()
         dist.destroy_process_group()
         return
+
+    sampling_steps = options.steps or cfg.test.validation_sampling_steps
+    logger.info(
+        "Sampling with %s, steps=%d, clamp_x0=%s",
+        options.sampler,
+        sampling_steps,
+        options.clamp_x0,
+    )
 
     batches = islice(loader, num_batches)
     for batch in tqdm(
@@ -140,7 +163,9 @@ def main(options):
                 boxes,
                 classes,
                 valid,
-                sampling_steps=cfg.test.validation_sampling_steps,
+                sampling_steps=sampling_steps,
+                clamp_x0=options.clamp_x0,
+                trace=options.trace_sampling,
             )
 
         targets = (images / 2 + 0.5).clamp(0, 1)
@@ -176,5 +201,27 @@ if __name__ == "__main__":
         "--timestep-mse",
         action="store_true",
         help="Print noise-prediction MSE at fixed timesteps instead of generating images",
+    )
+    parser.add_argument(
+        "--sampler",
+        choices=("dpm++", "ddim"),
+        default="dpm++",
+        help="Reverse sampler (default: dpm++)",
+    )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="Number of reverse sampling steps",
+    )
+    parser.add_argument(
+        "--clamp-x0",
+        action="store_true",
+        help="Clamp the implied clean image to [-1, 1] during sampling",
+    )
+    parser.add_argument(
+        "--trace-sampling",
+        action="store_true",
+        help="Print latent statistics after each reverse step",
     )
     main(parser.parse_args())
