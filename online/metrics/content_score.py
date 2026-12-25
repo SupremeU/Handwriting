@@ -1,4 +1,5 @@
 import argparse
+import math
 import pickle
 import random
 from pathlib import Path
@@ -24,24 +25,125 @@ IMAGE_TRANSFORM = transforms.Compose(
 )
 
 
-def _build_resnet18(num_classes):
-    model = models.resnet18(weights=None)
-    model.conv1 = nn.Conv2d(
-        1, 64, kernel_size=3, stride=1, padding=1, bias=False
-    )
-    model.maxpool = nn.Identity()
-    model.fc = nn.Linear(model.fc.in_features, num_classes)
-    return model
+class PositionalEncoding(nn.Module):
+    def __init__(self, d_model, dropout=0.1, max_len=512):
+        super().__init__()
+        positions = torch.arange(max_len).unsqueeze(1)
+        frequencies = torch.exp(
+            torch.arange(0, d_model, 2)
+            * (-math.log(10000.0) / d_model)
+        )
+        encoding = torch.zeros(max_len, d_model)
+        encoding[:, 0::2] = torch.sin(positions * frequencies)
+        encoding[:, 1::2] = torch.cos(positions * frequencies)
+        self.register_buffer("encoding", encoding.unsqueeze(1))
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        x = x + self.encoding[:x.size(0)]
+        return self.dropout(x)
+
+
+class Content_TR(nn.Module):
+    def __init__(
+        self,
+        d_model=512,
+        nhead=8,
+        num_encoder_layers=3,
+        dim_feedforward=2048,
+        dropout=0.1,
+        activation="relu",
+        normalize_before=True,
+        pretrained_backbone=False,
+    ):
+        super().__init__()
+        if pretrained_backbone:
+            weights = (
+                models.ResNet18_Weights.DEFAULT
+                if hasattr(models, "ResNet18_Weights")
+                else "DEFAULT"
+            )
+        else:
+            weights = None
+        backbone = models.resnet18(weights=weights)
+        self.feature_encoder = nn.Sequential(
+            nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False),
+            *list(backbone.children())[1:-2],
+        )
+        self.projection = (
+            nn.Identity() if d_model == 512 else nn.Linear(512, d_model)
+        )
+        self.position = PositionalEncoding(
+            d_model=d_model, dropout=dropout
+        )
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation=activation,
+            norm_first=normalize_before,
+            batch_first=False,
+        )
+        encoder_norm = nn.LayerNorm(d_model) if normalize_before else None
+        self.encoder = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_encoder_layers,
+            norm=encoder_norm,
+            enable_nested_tensor=False,
+        )
+
+    def forward(self, x):
+        x = self.feature_encoder(x)
+        x = x.flatten(2).permute(2, 0, 1)
+        x = self.projection(x)
+        x = self.position(x)
+        return self.encoder(x)
+
+
+class Content_Cls(nn.Module):
+    def __init__(
+        self,
+        d_model=512,
+        nhead=8,
+        num_encoder_layers=3,
+        num_classes=3755,
+        pretrained_backbone=False,
+    ):
+        super().__init__()
+        self.feature_ext = Content_TR(
+            d_model=d_model,
+            nhead=nhead,
+            num_encoder_layers=num_encoder_layers,
+            pretrained_backbone=pretrained_backbone,
+        )
+        self.cls_head = nn.Linear(d_model, num_classes)
+        self._reset_non_backbone_parameters()
+
+    def _reset_non_backbone_parameters(self):
+        for module in (self.feature_ext.encoder, self.cls_head):
+            for parameter in module.parameters():
+                if parameter.dim() > 1:
+                    nn.init.xavier_uniform_(parameter)
+        if self.cls_head.bias is not None:
+            nn.init.zeros_(self.cls_head.bias)
+
+    def forward(self, x):
+        x = self.feature_ext(x)
+        return self.cls_head(x.mean(dim=0))
 
 
 def _load_checkpoint(model, path):
     state = torch.load(path, map_location="cpu")
     if isinstance(state, dict) and "state_dict" in state:
         expected = state.get("num_classes")
-        if expected is not None and expected != model.fc.out_features:
+        if (
+            expected is not None
+            and expected != model.cls_head.out_features
+        ):
             raise ValueError(
                 f"Checkpoint expects {expected} classes, "
-                f"model has {model.fc.out_features}"
+                f"model has {model.cls_head.out_features}"
             )
         state = state["state_dict"]
     model.load_state_dict(state)
@@ -53,7 +155,10 @@ def build_content_classifier(
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
-    model = _build_resnet18(num_classes).to(device)
+    model = Content_Cls(
+        num_classes=num_classes,
+        pretrained_backbone=False,
+    ).to(device)
     if pretrained_model:
         _load_checkpoint(model, pretrained_model)
     return model.eval()
@@ -252,6 +357,7 @@ def train_content_classifier(
     seed=1001,
     device=None,
     max_writers=None,
+    pretrained_backbone=False,
 ):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -268,7 +374,10 @@ def train_content_classifier(
         seed=seed,
         max_writers=max_writers,
     )
-    model = _build_resnet18(len(dataset.characters)).to(device)
+    model = Content_Cls(
+        num_classes=len(dataset.characters),
+        pretrained_backbone=pretrained_backbone,
+    ).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=learning_rate, weight_decay=1e-4
     )
@@ -364,6 +473,11 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--seed", type=int, default=1001)
     parser.add_argument("--max-writers", type=int, default=None)
+    parser.add_argument(
+        "--pretrained-backbone",
+        action="store_true",
+        help="Use ImageNet-pretrained ResNet18 layers for the content encoder",
+    )
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
     train_content_classifier(
@@ -377,4 +491,5 @@ if __name__ == "__main__":
         seed=args.seed,
         device=args.device,
         max_writers=args.max_writers,
+        pretrained_backbone=args.pretrained_backbone,
     )
