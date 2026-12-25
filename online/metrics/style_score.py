@@ -12,6 +12,7 @@ from tqdm import tqdm
 
 
 IMAGE_SIZE = 64
+ONLINE_DIR = Path(__file__).resolve().parents[1]
 
 
 def _build_resnet18(num_classes):
@@ -288,7 +289,11 @@ def train_style_classifier(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--image-dir", required=True, type=Path)
+    parser.add_argument(
+        "--image-dir",
+        type=Path,
+        default=ONLINE_DIR / "online_data" / "test_img",
+    )
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=128)

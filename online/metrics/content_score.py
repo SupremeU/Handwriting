@@ -14,6 +14,7 @@ from tqdm import tqdm
 
 
 IMAGE_SIZE = 64
+ONLINE_DIR = Path(__file__).resolve().parents[1]
 IMAGE_TRANSFORM = transforms.Compose(
     [
         transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
@@ -93,18 +94,39 @@ def evaluate_content_score(model, data_loader, device=None):
     return metric.compute()
 
 
-def load_characters(path):
+def gb2312_level1_characters():
+    characters = []
+    for high in range(0xB0, 0xD8):
+        for low in range(0xA1, 0xFF):
+            if high == 0xD7 and low > 0xF9:
+                break
+            characters.append(bytes([high, low]).decode("gb2312"))
+    return characters
+
+
+def load_characters(path=None):
+    canonical = gb2312_level1_characters()
+    if path is None:
+        return canonical
     with Path(path).open("rb") as file:
         characters = pickle.load(file)
     if isinstance(characters, str):
-        return list(characters)
-    if isinstance(characters, dict):
-        return list(characters)
-    return list(characters)
+        characters = list(characters)
+    elif isinstance(characters, dict):
+        characters = list(characters)
+    else:
+        characters = list(characters)
+    missing = set(canonical) - set(characters)
+    if missing:
+        raise ValueError(
+            "The content character list must contain all 3755 "
+            "GB2312 level-1 characters"
+        )
+    return canonical
 
 
 class GeneratedContentImageDataset(Dataset):
-    def __init__(self, image_dir, character_file):
+    def __init__(self, image_dir, character_file=None):
         self.characters = load_characters(character_file)
         self.char_to_id = {
             character: index
@@ -139,7 +161,7 @@ class ContentTrainBatches(IterableDataset):
     def __init__(
         self,
         image_dir,
-        character_file,
+        character_file=None,
         *,
         batch_size=128,
         seed=1001,
@@ -321,10 +343,22 @@ def train_content_classifier(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--image-dir", required=True, type=Path)
-    parser.add_argument("--character-file", required=True, type=Path)
+    parser.add_argument(
+        "--image-dir",
+        type=Path,
+        default=ONLINE_DIR / "online_data" / "test_img",
+    )
+    parser.add_argument(
+        "--character-file",
+        type=Path,
+        default=None,
+        help=(
+            "Optional character list; defaults to the 3755 GB2312 "
+            "level-1 characters"
+        ),
+    )
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--workers", type=int, default=8)

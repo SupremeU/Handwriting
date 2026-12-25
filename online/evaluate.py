@@ -184,8 +184,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--character_file",
         type=Path,
-        default=PROJECT_DIR / "online_data" / "character.pkl",
-        help="Character list used by Content_score",
+        default=None,
+        help=(
+            "Optional character list for Content_score; defaults to the "
+            "3755 GB2312 level-1 characters"
+        ),
     )
     opt = parser.parse_args()
     main(opt)
