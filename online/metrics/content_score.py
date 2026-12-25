@@ -1,5 +1,4 @@
 import argparse
-import math
 import pickle
 import random
 from pathlib import Path
@@ -23,25 +22,6 @@ IMAGE_TRANSFORM = transforms.Compose(
         transforms.Normalize((0.5,), (0.5,)),
     ]
 )
-
-
-class PositionalEncoding(nn.Module):
-    def __init__(self, d_model, dropout=0.1, max_len=512):
-        super().__init__()
-        positions = torch.arange(max_len).unsqueeze(1)
-        frequencies = torch.exp(
-            torch.arange(0, d_model, 2)
-            * (-math.log(10000.0) / d_model)
-        )
-        encoding = torch.zeros(max_len, d_model)
-        encoding[:, 0::2] = torch.sin(positions * frequencies)
-        encoding[:, 1::2] = torch.cos(positions * frequencies)
-        self.register_buffer("encoding", encoding.unsqueeze(1))
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, x):
-        x = x + self.encoding[:x.size(0)]
-        return self.dropout(x)
 
 
 class Content_TR(nn.Module):
@@ -73,9 +53,8 @@ class Content_TR(nn.Module):
         self.projection = (
             nn.Identity() if d_model == 512 else nn.Linear(512, d_model)
         )
-        self.position = PositionalEncoding(
-            d_model=d_model, dropout=dropout
-        )
+        self.position = nn.Embedding(512, d_model)
+        self.position_dropout = nn.Dropout(dropout)
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=d_model,
             nhead=nhead,
@@ -97,7 +76,10 @@ class Content_TR(nn.Module):
         x = self.feature_encoder(x)
         x = x.flatten(2).permute(2, 0, 1)
         x = self.projection(x)
-        x = self.position(x)
+        positions = torch.arange(x.size(0), device=x.device)
+        x = self.position_dropout(
+            x + self.position(positions).unsqueeze(1)
+        )
         return self.encoder(x)
 
 
