@@ -3,11 +3,16 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image, ImageDraw
+from PIL import Image
+
+from utils.render import render_strokes
 
 
-def coords_render(coordinates, split, width, height, thickness, board=5):
-    coordinates = coordinates.copy()
+def coords_render(coordinates, split, width, height, thickness, board=None):
+    coordinates = np.asarray(coordinates).copy()
+    if coordinates.size == 0:
+        return Image.new("L", (width, height), color=255)
+
     coordinates[:, 0] = np.cumsum(coordinates[:, 0])
     coordinates[:, 1] = np.cumsum(coordinates[:, 1])
 
@@ -15,31 +20,29 @@ def coords_render(coordinates, split, width, height, thickness, board=5):
         end_indices = np.where(coordinates[:, -1] == 1)[0]
         if len(end_indices):
             coordinates = np.split(coordinates, end_indices, axis=0)[0]
-        stroke_indices = np.where(coordinates[:, 3] == 1)[0] + 1
-        strokes = np.split(coordinates, stroke_indices, axis=0)
+        if len(coordinates) == 0:
+            return Image.new("L", (width, height), color=255)
+        if coordinates.shape[1] > 3:
+            stroke_indices = np.where(coordinates[:, 3] == 1)[0] + 1
+            strokes = np.split(coordinates, stroke_indices, axis=0)
+        else:
+            strokes = [coordinates]
     else:
         strokes = [coordinates]
-    strokes = [stroke for stroke in strokes if len(stroke)]
-
-    points = np.concatenate(strokes, axis=0)[:, :2]
-    minimum = points.min(axis=0)
-    maximum = points.max(axis=0)
-    original_size = max((maximum - minimum).max(), 1e-6)
-    drawable_width = width - 2 * board
-    drawable_height = height - 2 * board
-
-    canvas = Image.new("L", (width, height), color=255)
-    draw = ImageDraw.Draw(canvas)
-    for stroke in strokes:
-        xy = stroke[:, :2].copy()
-        xy[:, 0] = (
-            (xy[:, 0] - minimum[0]) / original_size * drawable_width + board
-        )
-        xy[:, 1] = (
-            (xy[:, 1] - minimum[1]) / original_size * drawable_height + board
-        )
-        draw.line(np.round(xy).reshape(-1).tolist(), fill=0, width=thickness)
-    return canvas
+    strokes = [
+        stroke[:, :2].tolist()
+        for stroke in strokes
+        if len(stroke)
+    ]
+    pixels = render_strokes(
+        strokes,
+        width=width,
+        height=height,
+        supersample=4,
+        padding=board,
+        stroke_width=thickness,
+    )
+    return Image.frombytes("L", (width, height), pixels)
 
 
 def vis_genarate_samples(

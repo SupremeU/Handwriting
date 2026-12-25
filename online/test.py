@@ -97,7 +97,6 @@ def main(options):
                     width=48,
                     height=48,
                     thickness=1,
-                    board=0,
                 ).resize((113, 113))
                 filename = (
                     f"{data['writer_id'][index].item()}_"

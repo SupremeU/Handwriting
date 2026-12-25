@@ -1,7 +1,4 @@
 import argparse
-import ctypes
-import ctypes.util
-import math
 import os
 import pickle
 import struct
@@ -12,14 +9,17 @@ from multiprocessing import get_context
 from pathlib import Path
 
 
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from utils.render import render_trajectory
+
+
 SIZE = 64
 SUPERSAMPLE = 4
 PADDING = 4
 STROKE_WIDTH = 1.0
-HIGH_SIZE = SIZE * SUPERSAMPLE
-HIGH_PADDING = PADDING * SUPERSAMPLE
-INVERT_TABLE = bytes(255 - value for value in range(256))
-_CAIRO = None
 
 
 class _Array:
@@ -85,169 +85,14 @@ class _ArrayProxy:
         return (
             _numpy_reconstruct,
             (sys.modules["numpy"].ndarray, (0,), b"b"),
-            (1, self.shape, sys.modules["numpy"].dtype("u1"), False, self.data),
+            (
+                1,
+                self.shape,
+                sys.modules["numpy"].dtype("u1"),
+                False,
+                self.data,
+            ),
         )
-
-
-def split_strokes(rows):
-    strokes = []
-    current = []
-    for x, y, _, pen_up, pen_end in rows:
-        current.append((x, y))
-        if pen_up == 1.0 or pen_end == 1.0:
-            if current:
-                strokes.append(current)
-                current = []
-    if current:
-        strokes.append(current)
-    return strokes
-
-
-class CairoRenderer:
-    def __init__(self):
-        library = ctypes.CDLL(ctypes.util.find_library("cairo"))
-        pointer = ctypes.c_void_p
-        double = ctypes.c_double
-        integer = ctypes.c_int
-
-        library.cairo_image_surface_create.argtypes = [integer, integer, integer]
-        library.cairo_image_surface_create.restype = pointer
-        library.cairo_create.argtypes = [pointer]
-        library.cairo_create.restype = pointer
-        library.cairo_set_source_rgba.argtypes = [pointer, double, double, double, double]
-        library.cairo_set_line_width.argtypes = [pointer, double]
-        library.cairo_set_line_cap.argtypes = [pointer, integer]
-        library.cairo_set_line_join.argtypes = [pointer, integer]
-        library.cairo_set_antialias.argtypes = [pointer, integer]
-        library.cairo_set_operator.argtypes = [pointer, integer]
-        library.cairo_paint.argtypes = [pointer]
-        library.cairo_move_to.argtypes = [pointer, double, double]
-        library.cairo_line_to.argtypes = [pointer, double, double]
-        library.cairo_stroke.argtypes = [pointer]
-        library.cairo_arc.argtypes = [pointer, double, double, double, double, double]
-        library.cairo_fill.argtypes = [pointer]
-        library.cairo_surface_flush.argtypes = [pointer]
-        library.cairo_save.argtypes = [pointer]
-        library.cairo_restore.argtypes = [pointer]
-        library.cairo_scale.argtypes = [pointer, double, double]
-        library.cairo_set_source.argtypes = [pointer, pointer]
-        library.cairo_pattern_create_for_surface.argtypes = [pointer]
-        library.cairo_pattern_create_for_surface.restype = pointer
-        library.cairo_pattern_set_filter.argtypes = [pointer, integer]
-        library.cairo_destroy.argtypes = [pointer]
-        library.cairo_surface_destroy.argtypes = [pointer]
-        library.cairo_pattern_destroy.argtypes = [pointer]
-        library.cairo_image_surface_get_data.argtypes = [pointer]
-        library.cairo_image_surface_get_data.restype = ctypes.POINTER(ctypes.c_ubyte)
-        library.cairo_image_surface_get_stride.argtypes = [pointer]
-        library.cairo_image_surface_get_stride.restype = integer
-
-        self.library = library
-        self.high_surface = library.cairo_image_surface_create(
-            2, HIGH_SIZE, HIGH_SIZE
-        )
-        self.high_context = library.cairo_create(self.high_surface)
-        self.low_surface = library.cairo_image_surface_create(2, SIZE, SIZE)
-        self.low_context = library.cairo_create(self.low_surface)
-        self.pattern = library.cairo_pattern_create_for_surface(
-            self.high_surface
-        )
-        library.cairo_pattern_set_filter(self.pattern, 2)
-
-        library.cairo_set_line_width(
-            self.high_context, STROKE_WIDTH * SUPERSAMPLE
-        )
-        library.cairo_set_line_cap(self.high_context, 1)
-        library.cairo_set_line_join(self.high_context, 1)
-        library.cairo_set_antialias(self.high_context, 2)
-        library.cairo_surface_flush(self.low_surface)
-        self.low_data = library.cairo_image_surface_get_data(
-            self.low_surface
-        )
-        self.low_stride = library.cairo_image_surface_get_stride(
-            self.low_surface
-        )
-
-    def render(self, rows):
-        library = self.library
-        high_context = self.high_context
-        low_context = self.low_context
-        strokes = split_strokes(rows)
-        points = [point for stroke in strokes for point in stroke]
-        if not points:
-            return bytes([255]) * (SIZE * SIZE)
-
-        minimum_x = min(point[0] for point in points)
-        maximum_x = max(point[0] for point in points)
-        minimum_y = min(point[1] for point in points)
-        maximum_y = max(point[1] for point in points)
-        width = maximum_x - minimum_x
-        height = maximum_y - minimum_y
-        if max(width, height) < 1e-6:
-            return bytes([255]) * (SIZE * SIZE)
-
-        scale = (HIGH_SIZE - 2 * HIGH_PADDING) / max(width, height)
-        offset_x = (HIGH_SIZE - width * scale) / 2.0
-        offset_y = (HIGH_SIZE - height * scale) / 2.0
-
-        library.cairo_set_operator(high_context, 0)
-        library.cairo_paint(high_context)
-        library.cairo_set_operator(high_context, 2)
-        library.cairo_set_source_rgba(high_context, 0.0, 0.0, 0.0, 1.0)
-
-        radius = STROKE_WIDTH * SUPERSAMPLE * 0.5
-        for stroke in strokes:
-            first_x = (stroke[0][0] - minimum_x) * scale + offset_x
-            first_y = (stroke[0][1] - minimum_y) * scale + offset_y
-            if len(stroke) == 1:
-                library.cairo_arc(
-                    high_context,
-                    first_x,
-                    first_y,
-                    radius,
-                    0.0,
-                    2.0 * math.pi,
-                )
-                library.cairo_fill(high_context)
-                continue
-            library.cairo_move_to(high_context, first_x, first_y)
-            for x, y in stroke[1:]:
-                library.cairo_line_to(
-                    high_context,
-                    (x - minimum_x) * scale + offset_x,
-                    (y - minimum_y) * scale + offset_y,
-                )
-            library.cairo_stroke(high_context)
-
-        library.cairo_surface_flush(self.high_surface)
-        library.cairo_set_operator(low_context, 0)
-        library.cairo_paint(low_context)
-        library.cairo_set_operator(low_context, 2)
-        library.cairo_save(low_context)
-        ratio = SIZE / HIGH_SIZE
-        library.cairo_scale(low_context, ratio, ratio)
-        library.cairo_set_source(low_context, self.pattern)
-        library.cairo_paint(low_context)
-        library.cairo_restore(low_context)
-        library.cairo_surface_flush(self.low_surface)
-
-        if self.low_stride == SIZE:
-            raw = ctypes.string_at(self.low_data, SIZE * SIZE)
-        else:
-            raw = b"".join(
-                ctypes.string_at(
-                    self.low_data + row * self.low_stride, SIZE
-                )
-                for row in range(SIZE)
-            )
-        return raw.translate(INVERT_TABLE)
-
-
-def render_math_style(rows):
-    global _CAIRO
-    if _CAIRO is None:
-        _CAIRO = CairoRenderer()
-    return _CAIRO.render(rows)
 
 
 def load_pickle(path):
@@ -316,7 +161,13 @@ def render_writer(task):
                 values[index * 5:(index + 1) * 5]
                 for index in range(n)
             ]
-            data = render_math_style(rows)
+            data = render_trajectory(
+                rows,
+                size=SIZE,
+                supersample=SUPERSAMPLE,
+                padding=PADDING,
+                stroke_width=STROKE_WIDTH,
+            )
         rendered[character] = _ArrayProxy((SIZE, SIZE), data)
     output_path = Path(output_img) / filename
     write_pickle(output_path, rendered)
