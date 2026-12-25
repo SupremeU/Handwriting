@@ -4,19 +4,37 @@ from itertools import islice
 
 import torch
 import torch.distributed as dist
+from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from data_loader.loader import LGDataset, lg_collate_fn
 from models.diffusion import Diffusion
 from parse_config import assert_and_infer_cfg, cfg, cfg_from_file
-from train import build_model, make_loader
+from train import build_model
 from utils.logger import create_logger, set_log
-from utils.util import save_images
+from utils.util import fix_seed, save_images
+
+
+def make_test_loader(split, batch_size):
+    training = split == "train"
+    dataset = LGDataset(training=training)
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=training,
+        drop_last=False,
+        collate_fn=lg_collate_fn,
+        num_workers=cfg.data_loader.num_workers,
+        pin_memory=True,
+        persistent_workers=cfg.data_loader.num_workers > 0,
+    )
 
 
 @torch.no_grad()
 def main(options):
     cfg_from_file(options.cfg_file)
     assert_and_infer_cfg()
+    fix_seed(cfg.train.seed)
 
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
@@ -31,7 +49,18 @@ def main(options):
 
     logs = set_log(cfg.test.out_dir)
     logger = create_logger(logs["log"])
-    loader, _ = make_loader(False, cfg.test.batch_size)
+    loader = make_test_loader(options.split, cfg.test.batch_size)
+    num_batches = (
+        options.batches
+        if options.batches is not None
+        else cfg.test.validation_batches
+    )
+    logger.info(
+        "Testing split=%s, batches=%d (%d images)",
+        options.split,
+        num_batches,
+        num_batches * cfg.test.batch_size,
+    )
 
     model = build_model().to(device)
     checkpoint = torch.load(
@@ -43,10 +72,10 @@ def main(options):
     diffusion = Diffusion(device, noise_offset=cfg.model.noise_offset)
     use_bf16 = cfg.train.precision == "bf16"
 
-    batches = islice(loader, cfg.test.validation_batches)
+    batches = islice(loader, num_batches)
     for batch in tqdm(
         batches,
-        total=cfg.test.validation_batches,
+        total=num_batches,
         desc="Testing",
     ):
         images, _, _, _, _, _, names, meta = batch
@@ -84,4 +113,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cfg", dest="cfg_file", default="configs/IAM64_scratch.yml")
     parser.add_argument("--checkpoint", required=True)
+    parser.add_argument(
+        "--split",
+        choices=("validation", "train"),
+        default="validation",
+        help="Dataset split to generate samples from (default: validation)",
+    )
+    parser.add_argument(
+        "--batches",
+        type=int,
+        default=None,
+        help="Number of batches to generate; defaults to test.validation_batches",
+    )
     main(parser.parse_args())
