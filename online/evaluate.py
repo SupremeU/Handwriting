@@ -111,7 +111,9 @@ def main(opt):
         print(f"the avg normalized DTW is {dtw}")
 
     if opt.metric == "Style_score":
-        test_dataset = test_offline_Style_Dataset(data_path, False)
+        test_dataset = test_offline_Style_Dataset(
+            data_path, False, num_img=opt.style_images
+        )
         print("num testing images:", len(test_dataset))
         test_loader = torch.utils.data.DataLoader(
             test_dataset,
@@ -172,6 +174,15 @@ if __name__ == "__main__":
         help="Metric to evaluate",
     )
     parser.add_argument("--batchsize", type=int, default=16)
+    parser.add_argument(
+        "--style_images",
+        type=int,
+        default=5,
+        help=(
+            "Number of generated images averaged per writer for Style_score "
+            "(SDT paper uses 15)"
+        ),
+    )
     parser.add_argument(
         "--pretrained_model",
         type=str,
