@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Evaluate the images in metric/gt and metric/fake.
+"""Evaluate offline handwriting metrics.
 
 FID, SWD, Inception Score, and Geometry Score are distribution metrics and do
 not require matching filenames. SSIM, RMSE, and LPIPS are evaluated only on
-same-named pairs.
+same-named pairs. Style and Content are image-classification accuracies.
 """
 
 from __future__ import annotations
@@ -42,25 +42,21 @@ def parse_args() -> argparse.Namespace:
     metric_dir = Path(__file__).resolve().parent
     offline_dir = metric_dir.parent
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--real", type=Path, default=metric_dir / "gt")
-    parser.add_argument("--fake", type=Path, default=metric_dir / "fake")
+    parser.add_argument(
+        "--data_path",
+        type=Path,
+        default=offline_dir / "test_output",
+        help="test_output root or a timestamped run directory",
+    )
+    parser.add_argument("--real", type=Path, default=None)
+    parser.add_argument("--fake", type=Path, default=None)
     parser.add_argument(
         "--metrics",
         nargs="+",
-        choices=(
-            "fid",
-            "swd",
-            "is",
-            "ssim",
-            "rmse",
-            "lpips",
-            "geom",
-            "style",
-            "content",
-            "all",
-        ),
-        default=("fid", "swd"),
-        help="Metrics to compute (default: fid swd).",
+        choices=("fid", "swd", "is", "ssim", "rmse", "lpips", "geom",
+                 "style", "content", "all"),
+        default=("style", "content"),
+        help="Metrics to compute (default: style content).",
     )
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:N")
     parser.add_argument("--batch-size", type=int, default=32)
@@ -100,6 +96,25 @@ def image_files(directory: Path) -> list[Path]:
     if not files:
         raise ValueError(f"no supported images found in: {directory}")
     return files
+
+
+def resolve_test_output(data_path: Path) -> Path | None:
+    root = Path(data_path).expanduser().resolve()
+    if (root / "sample" / "fake").is_dir() and any(
+        (root / "sample" / "fake").glob("*.png")
+    ):
+        return root
+    if root.is_dir():
+        runs = sorted(
+            (path for path in root.iterdir() if path.is_dir()),
+            key=lambda path: path.name,
+            reverse=True,
+        )
+        for run in runs:
+            fake = run / "sample" / "fake"
+            if fake.is_dir() and any(fake.glob("*.png")):
+                return run
+    return None
 
 
 def select_files(files: Sequence[Path], limit: int | None, seed: int) -> list[Path]:
@@ -426,31 +441,42 @@ def main() -> int:
 
     metrics = list(args.metrics)
     if "all" in metrics:
-        metrics = [
-            "fid",
-            "swd",
-            "is",
-            "ssim",
-            "rmse",
-            "lpips",
-            "geom",
-            "style",
-            "content",
-        ]
+        metrics = ["style", "content"]
     metrics = list(dict.fromkeys(metrics))
     real_metrics = {"fid", "swd", "ssim", "rmse", "lpips", "geom"}
     needs_real = any(name in real_metrics for name in metrics)
 
     try:
         device = resolve_device(args.device)
+        if args.fake is not None:
+            fake_path = args.fake
+            real_path = args.real
+            if real_path is None:
+                run_path = resolve_test_output(args.data_path)
+                if run_path is not None:
+                    real_path = run_path / "sample" / "gt"
+        else:
+            run_path = resolve_test_output(args.data_path)
+            if run_path is not None:
+                fake_path = run_path / "sample" / "fake"
+                real_path = args.real or (run_path / "sample" / "gt")
+            else:
+                fake_path = args.fake or (Path(__file__).resolve().parent / "fake")
+                real_path = args.real or (Path(__file__).resolve().parent / "gt")
+        if needs_real and real_path is None:
+            raise ValueError(
+                "This metric needs a real-image directory; pass --real"
+            )
         real_files = (
             select_files(
-                image_files(args.real), args.max_images, args.seed
+                image_files(real_path), args.max_images, args.seed
             )
             if needs_real
             else []
         )
-        fake_files = select_files(image_files(args.fake), args.max_images, args.seed + 1)
+        fake_files = select_files(
+            image_files(fake_path), args.max_images, args.seed + 1
+        )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -461,8 +487,8 @@ def main() -> int:
     print(f"real={len(real_files)} fake={len(fake_files)} device={device}")
 
     results: dict[str, Any] = {
-        "real_dir": str(args.real.resolve()),
-        "fake_dir": str(args.fake.resolve()),
+        "real_dir": str(real_path.resolve()) if real_path is not None else None,
+        "fake_dir": str(fake_path.resolve()),
         "real_images": len(real_files),
         "fake_images": len(fake_files),
         "device": str(device),
