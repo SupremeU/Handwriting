@@ -49,9 +49,11 @@ def main(options):
             len(loader), math.ceil(requested / cfg.test.batch_size)
         )
 
+    write_online = options.store_type in ("online", "all")
+    write_images = options.store_type in ("img", "all")
     output_env = None
     sample_count = 0
-    if options.store_type == "online":
+    if write_online:
         import lmdb
 
         output_path = os.path.join(logs["log"], "test")
@@ -74,7 +76,7 @@ def main(options):
 
         predictions = predictions.float().cpu().numpy()
         trajectories = data["traj"].float().cpu().numpy()
-        if options.store_type == "online":
+        if write_online:
             cache = {}
             for index, prediction in enumerate(predictions):
                 prediction, _ = dxdynp_to_list(prediction)
@@ -89,7 +91,7 @@ def main(options):
                 sample_count += 1
             cache[b"num_sample"] = str(sample_count).encode("utf-8")
             writeCache(output_env, cache)
-        else:
+        if write_images:
             for index, prediction in enumerate(predictions):
                 image = coords_render(
                     prediction,
@@ -115,6 +117,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cfg", dest="cfg_file", default="configs/IAM64_scratch.yml")
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--store-type", choices=("online", "img"), default="img")
+    parser.add_argument(
+        "--store-type",
+        choices=("online", "img", "all"),
+        default="all",
+        help="Generated outputs to save (default: both)",
+    )
     parser.add_argument("--sample-size", default="50")
     main(parser.parse_args())
