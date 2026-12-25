@@ -5,24 +5,14 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch import nn
 from torch.utils.data import DataLoader, Dataset, random_split
-from torchvision import models
 from tqdm import tqdm
+
+from models.image_classifier import Content_Cls
 
 
 IMAGE_SIZE = 64
 ONLINE_DIR = Path(__file__).resolve().parents[1]
-
-
-def _build_resnet18(num_classes):
-    model = models.resnet18(weights=None)
-    model.conv1 = nn.Conv2d(
-        1, 64, kernel_size=3, stride=1, padding=1, bias=False
-    )
-    model.maxpool = nn.Identity()
-    model.fc = nn.Linear(model.fc.in_features, num_classes)
-    return model
 
 
 def _normalize(images):
@@ -33,10 +23,13 @@ def _load_checkpoint(model, path):
     state = torch.load(path, map_location="cpu")
     if isinstance(state, dict) and "state_dict" in state:
         expected = state.get("num_classes")
-        if expected is not None and expected != model.fc.out_features:
+        if (
+            expected is not None
+            and expected != model.cls_head.out_features
+        ):
             raise ValueError(
                 f"Checkpoint expects {expected} writers, "
-                f"model has {model.fc.out_features}"
+                f"model has {model.cls_head.out_features}"
             )
         state = state["state_dict"]
     model.load_state_dict(state)
@@ -48,7 +41,10 @@ def build_style_classifier(
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
-    model = _build_resnet18(num_classes).to(device)
+    model = Content_Cls(
+        num_classes=num_classes,
+        pretrained_backbone=False,
+    ).to(device)
     if pretrained_model:
         _load_checkpoint(model, pretrained_model)
     return model.eval()
@@ -164,6 +160,7 @@ def train_style_classifier(
     device=None,
     max_writers=None,
     max_samples=None,
+    pretrained_backbone=False,
 ):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -207,7 +204,10 @@ def train_style_classifier(
         else None
     )
 
-    model = _build_resnet18(dataset.num_classes).to(device)
+    model = Content_Cls(
+        num_classes=dataset.num_classes,
+        pretrained_backbone=pretrained_backbone,
+    ).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=learning_rate, weight_decay=1e-4
     )
@@ -303,6 +303,11 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=1001)
     parser.add_argument("--max-writers", type=int, default=None)
     parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument(
+        "--pretrained-backbone",
+        action="store_true",
+        help="Use ImageNet-pretrained ResNet18 layers for the classifier",
+    )
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
     train_style_classifier(
@@ -317,4 +322,5 @@ if __name__ == "__main__":
         device=args.device,
         max_writers=args.max_writers,
         max_samples=args.max_samples,
+        pretrained_backbone=args.pretrained_backbone,
     )
