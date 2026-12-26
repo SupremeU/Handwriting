@@ -13,18 +13,30 @@ class Content_TR(nn.Module):
         dropout=0.1,
         activation="relu",
         normalize_before=True,
+        backbone_name="resnet18",
         pretrained_backbone=False,
     ):
         super().__init__()
-        if pretrained_backbone:
-            weights = (
-                models.ResNet18_Weights.DEFAULT
-                if hasattr(models, "ResNet18_Weights")
-                else "DEFAULT"
+        backbone_builders = {
+            "resnet18": (models.resnet18, 512),
+            "resnet50": (models.resnet50, 2048),
+        }
+        if backbone_name not in backbone_builders:
+            raise ValueError(
+                f"Unsupported backbone {backbone_name!r}; "
+                f"choose from {sorted(backbone_builders)}"
             )
+        if pretrained_backbone:
+            weight_enums = {
+                "resnet18": getattr(models, "ResNet18_Weights", None),
+                "resnet50": getattr(models, "ResNet50_Weights", None),
+            }
+            weight_enum = weight_enums[backbone_name]
+            weights = weight_enum.DEFAULT if weight_enum is not None else "DEFAULT"
         else:
             weights = None
-        backbone = models.resnet18(weights=weights)
+        backbone_builder, backbone_dim = backbone_builders[backbone_name]
+        backbone = backbone_builder(weights=weights)
         input_conv = nn.Conv2d(
             1, 64, kernel_size=7, stride=2, padding=3, bias=False
         )
@@ -35,12 +47,16 @@ class Content_TR(nn.Module):
                 input_conv.weight.copy_(
                     backbone.conv1.weight.mean(dim=1, keepdim=True)
                 )
+        backbone_layers = list(backbone.children())[1:-2]
+        backbone_layers[2] = nn.Identity()
         self.feature_encoder = nn.Sequential(
             input_conv,
-            *list(backbone.children())[1:-2],
+            *backbone_layers,
         )
         self.projection = (
-            nn.Identity() if d_model == 512 else nn.Linear(512, d_model)
+            nn.Identity()
+            if d_model == backbone_dim
+            else nn.Linear(backbone_dim, d_model)
         )
         self.position = nn.Embedding(512, d_model)
         self.position_dropout = nn.Dropout(dropout)
@@ -79,24 +95,30 @@ class Content_Cls(nn.Module):
         nhead=8,
         num_encoder_layers=3,
         num_classes=3755,
+        backbone_name="resnet18",
         pretrained_backbone=False,
     ):
         super().__init__()
+        self.backbone_name = backbone_name
         self.feature_ext = Content_TR(
             d_model=d_model,
             nhead=nhead,
             num_encoder_layers=num_encoder_layers,
+            backbone_name=backbone_name,
             pretrained_backbone=pretrained_backbone,
         )
         self.cls_head = nn.Linear(d_model, num_classes)
         self._reset_non_backbone_parameters()
 
     def _reset_non_backbone_parameters(self):
-        for module in (
+        modules = [
             self.feature_ext.encoder,
             self.feature_ext.position,
             self.cls_head,
-        ):
+        ]
+        if isinstance(self.feature_ext.projection, nn.Linear):
+            modules.append(self.feature_ext.projection)
+        for module in modules:
             for parameter in module.parameters():
                 if parameter.dim() > 1:
                     nn.init.xavier_uniform_(parameter)

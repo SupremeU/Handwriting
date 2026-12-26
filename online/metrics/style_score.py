@@ -17,6 +17,7 @@ from models.image_classifier import Content_Cls
 
 
 IMAGE_SIZE = 64
+BACKBONE_NAME = "resnet18"
 ONLINE_DIR = Path(__file__).resolve().parents[1]
 IMAGE_TRANSFORM = transforms.Compose(
     [
@@ -52,6 +53,12 @@ def _stratified_split(labels, validation_fraction, seed):
 def _load_checkpoint(model, path):
     state = torch.load(path, map_location="cpu")
     if isinstance(state, dict) and "state_dict" in state:
+        expected_backbone = state.get("backbone", "resnet18")
+        if expected_backbone != model.backbone_name:
+            raise ValueError(
+                f"Checkpoint expects {expected_backbone}, "
+                f"model uses {model.backbone_name}"
+            )
         expected = state.get("num_classes")
         if (
             expected is not None
@@ -73,6 +80,7 @@ def build_style_classifier(
     device = torch.device(device)
     model = Content_Cls(
         num_classes=num_classes,
+        backbone_name=BACKBONE_NAME,
         pretrained_backbone=False,
     ).to(device)
     if pretrained_model:
@@ -264,6 +272,7 @@ def train_style_classifier(
 
     model = Content_Cls(
         num_classes=dataset.num_classes,
+        backbone_name=BACKBONE_NAME,
         pretrained_backbone=pretrained_backbone,
     ).to(device)
     optimizer = torch.optim.AdamW(
@@ -342,6 +351,7 @@ def train_style_classifier(
             "state_dict": model.state_dict(),
             "num_classes": dataset.num_classes,
             "in_channels": 1,
+            "backbone": BACKBONE_NAME,
             "image_size": IMAGE_SIZE,
             "epoch": epoch + 1,
             "val_accuracy": validation_accuracy,
