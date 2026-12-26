@@ -209,7 +209,7 @@ def train_content_classifier(
     data_dir,
     output_path,
     *,
-    epochs=5,
+    epochs=20,
     batch_size=128,
     learning_rate=1e-3,
     workers=8,
@@ -218,6 +218,7 @@ def train_content_classifier(
     device=None,
     max_writers=None,
     pretrained_backbone=False,
+    save_every=5,
 ):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -271,6 +272,11 @@ def train_content_classifier(
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if save_every < 0:
+        raise ValueError("save_every must be non-negative")
+    latest_path = output_path.with_name(
+        f"{output_path.stem}_last{output_path.suffix}"
+    )
     best_accuracy = -1.0
 
     for epoch in range(epochs):
@@ -320,17 +326,28 @@ def train_content_classifier(
             f"val_acc={validation_accuracy}",
             flush=True,
         )
-        if validation_accuracy >= best_accuracy:
-            best_accuracy = validation_accuracy
-            torch.save(
-                {
-                    "state_dict": model.state_dict(),
-                    "num_classes": train_dataset.num_classes,
-                    "in_channels": 3,
-                    "image_size": IMAGE_SIZE,
-                },
-                output_path,
+        checkpoint = {
+            "state_dict": model.state_dict(),
+            "num_classes": train_dataset.num_classes,
+            "in_channels": 3,
+            "image_size": IMAGE_SIZE,
+            "epoch": epoch + 1,
+            "val_accuracy": validation_accuracy,
+        }
+        torch.save(checkpoint, latest_path)
+        if save_every and (
+            (epoch + 1) % save_every == 0 or epoch + 1 == epochs
+        ):
+            epoch_path = output_path.with_name(
+                f"{output_path.stem}_epoch{epoch + 1:03d}"
+                f"{output_path.suffix}"
             )
+            torch.save(checkpoint, epoch_path)
+            print(f"saved epoch checkpoint: {epoch_path}", flush=True)
+        if validation_accuracy > best_accuracy:
+            best_accuracy = validation_accuracy
+            torch.save(checkpoint, output_path)
+            print(f"saved best checkpoint: {output_path}", flush=True)
     return best_accuracy
 
 
@@ -399,10 +416,11 @@ if __name__ == "__main__":
         type=Path,
         default=OFFLINE_DIR / "model_zoo" / "content_score.pth",
     )
-    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--save-every", type=int, default=5)
     parser.add_argument("--validation-fraction", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=1001)
     parser.add_argument("--max-writers", type=int, default=None)
@@ -424,4 +442,5 @@ if __name__ == "__main__":
         device=args.device,
         max_writers=args.max_writers,
         pretrained_backbone=args.pretrained_backbone,
+        save_every=args.save_every,
     )
