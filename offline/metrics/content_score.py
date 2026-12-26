@@ -280,7 +280,9 @@ def train_content_classifier(
         total_loss = 0.0
         progress = tqdm(
             train_loader,
+            total=len(train_loader),
             desc=f"Content {epoch + 1}/{epochs}",
+            unit="batch",
             dynamic_ncols=True,
         )
         for images, labels in progress:
