@@ -213,7 +213,7 @@ def train_style_classifier(
     batch_size=128,
     learning_rate=3e-4,
     workers=8,
-    validation_fraction=0.05,
+    validation_fraction=0.01,
     seed=1001,
     device=None,
     max_writers=None,
@@ -422,7 +422,7 @@ if __name__ == "__main__":
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--save-every", type=int, default=5)
-    parser.add_argument("--validation-fraction", type=float, default=0.05)
+    parser.add_argument("--validation-fraction", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=1001)
     parser.add_argument("--max-writers", type=int, default=None)
     parser.add_argument(
