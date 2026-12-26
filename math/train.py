@@ -5,7 +5,6 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
-from torch.utils.data.distributed import DistributedSampler
 
 from data_loader.loader import LGDataset, lg_collate_fn, load_dataset_vocab
 from models.diffusion import Diffusion
@@ -13,6 +12,7 @@ from models.unet import UNetModel
 from parse_config import assert_and_infer_cfg, cfg, cfg_from_file
 from trainer.trainer import Trainer
 from utils.logger import create_logger, set_log
+from utils.sampler import ResumableDistributedSampler
 from utils.util import fix_seed
 
 
@@ -33,7 +33,15 @@ def build_model():
 
 def make_loader(training, batch_size):
     dataset = LGDataset(training=training)
-    sampler = DistributedSampler(dataset, shuffle=training) if training else None
+    sampler = (
+        ResumableDistributedSampler(
+            dataset,
+            shuffle=True,
+            batch_size=batch_size,
+        )
+        if training
+        else None
+    )
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
@@ -53,12 +61,28 @@ def load_training_state(checkpoint_path, model, optimizer, loader_length):
     model.load_state_dict(checkpoint["model"], strict=True)
     optimizer.load_state_dict(checkpoint["optimizer"])
 
+    accumulation_steps = cfg.train.gradient_accumulation_steps
+    saved_accumulation = checkpoint.get("gradient_accumulation_steps")
+    if (
+        saved_accumulation is not None
+        and saved_accumulation != accumulation_steps
+    ):
+        raise ValueError(
+            "Cannot resume with different gradient accumulation: "
+            f"checkpoint={saved_accumulation}, config={accumulation_steps}"
+        )
+
     if "batch_offset" in checkpoint:
         epoch = checkpoint["epoch"]
         batch_offset = checkpoint["batch_offset"]
         if batch_offset >= loader_length:
             epoch += 1
             batch_offset = 0
+        if batch_offset % accumulation_steps:
+            raise ValueError(
+                f"Checkpoint batch_offset={batch_offset} is not on an "
+                f"optimizer-step boundary for accumulation={accumulation_steps}"
+            )
         return epoch, batch_offset, checkpoint["global_step"]
 
     total_step = checkpoint.get("total_step", -1)
@@ -67,6 +91,11 @@ def load_training_state(checkpoint_path, model, optimizer, loader_length):
     if batch_offset >= loader_length:
         epoch += 1
         batch_offset = 0
+    if batch_offset % accumulation_steps:
+        raise ValueError(
+            f"Recovered batch_offset={batch_offset} is not on an "
+            f"optimizer-step boundary for accumulation={accumulation_steps}"
+        )
     return epoch, batch_offset, total_step + 1
 
 

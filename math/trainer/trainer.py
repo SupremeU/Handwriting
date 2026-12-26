@@ -81,6 +81,9 @@ class Trainer:
             "epoch": epoch,
             "batch_offset": batch_offset,
             "global_step": self.global_step,
+            "gradient_accumulation_steps": (
+                cfg.train.gradient_accumulation_steps
+            ),
         }
         checkpoint_path = os.path.join(self.model_dir, "latest.pt")
         temporary_path = checkpoint_path + ".tmp"
@@ -144,13 +147,14 @@ class Trainer:
         for epoch in range(self.start_epoch, cfg.solver.epochs):
             self.train_sampler.set_epoch(epoch)
             start_batch = self.batch_offset if epoch == self.start_epoch else 0
-            batches = islice(self.train_loader, start_batch, None)
-            batches = enumerate(batches, start=start_batch)
+            self.train_sampler.set_start_batch(start_batch)
+            total_batches = start_batch + len(self.train_loader)
+            batches = enumerate(self.train_loader, start=start_batch)
 
             if dist.get_rank() == 0:
                 progress = tqdm(
                     batches,
-                    total=len(self.train_loader),
+                    total=total_batches,
                     initial=start_batch,
                     desc=f"Epoch {epoch + 1}",
                     dynamic_ncols=True,
@@ -166,7 +170,8 @@ class Trainer:
             for batch_index, batch in progress:
                 if accumulation_count == 0:
                     group_size = min(
-                        accumulation_steps, len(self.train_loader) - batch_index
+                        accumulation_steps,
+                        total_batches - batch_index,
                     )
                 accumulation_count += 1
                 should_step = accumulation_count == group_size
