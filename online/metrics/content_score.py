@@ -224,6 +224,8 @@ class ContentTrainBatches(IterableDataset):
         batch_size=128,
         seed=1001,
         max_writers=None,
+        num_workers=1,
+        writer_pool_size=4,
     ):
         self.paths = sorted(
             Path(image_dir).glob("*.pkl"),
@@ -244,8 +246,14 @@ class ContentTrainBatches(IterableDataset):
         self.batch_size = batch_size
         self.seed = seed
         self.epoch = 0
+        if num_workers < 1:
+            raise ValueError("num_workers must be at least 1")
+        if writer_pool_size < 1:
+            raise ValueError("writer_pool_size must be at least 1")
+        self.num_workers = int(num_workers)
+        self.writer_pool_size = int(writer_pool_size)
         self.num_samples = 0
-        self.total_batches = 0
+        writer_counts = []
         for path in self.paths:
             with path.open("rb") as file:
                 images = pickle.load(file)
@@ -253,7 +261,14 @@ class ContentTrainBatches(IterableDataset):
                 character in self.char_to_id for character in images
             )
             self.num_samples += count
-            self.total_batches += math.ceil(count / self.batch_size)
+            writer_counts.append(count)
+        self.total_batches = sum(
+            math.ceil(
+                sum(writer_counts[worker_id :: self.num_workers])
+                / self.batch_size
+            )
+            for worker_id in range(self.num_workers)
+        )
 
     def set_epoch(self, epoch):
         self.epoch = epoch
@@ -275,40 +290,68 @@ class ContentTrainBatches(IterableDataset):
             self.seed + self.epoch * 100003 + worker_id * 97
         )
         rng.shuffle(paths)
+        path_iterator = iter(paths)
+        active_writers = []
 
-        for path in paths:
-            with path.open("rb") as file:
-                images = pickle.load(file)
-            samples = []
-            for character, array in images.items():
-                label = self.char_to_id.get(character)
-                if label is None:
-                    continue
-                array = np.asarray(array, dtype=np.uint8)
-                if array.shape != (IMAGE_SIZE, IMAGE_SIZE):
-                    raise ValueError(
-                        f"Expected 64x64 image in {path}, got {array.shape}"
-                    )
-                samples.append((array, label))
-            rng.shuffle(samples)
+        def refill_writers():
+            while (
+                len(active_writers) < self.writer_pool_size
+            ):
+                try:
+                    path = next(path_iterator)
+                except StopIteration:
+                    return
+                with path.open("rb") as file:
+                    images = pickle.load(file)
+                samples = []
+                for character, array in images.items():
+                    label = self.char_to_id.get(character)
+                    if label is None:
+                        continue
+                    array = np.asarray(array, dtype=np.uint8)
+                    if array.shape != (IMAGE_SIZE, IMAGE_SIZE):
+                        raise ValueError(
+                            f"Expected 64x64 image in {path}, "
+                            f"got {array.shape}"
+                        )
+                    samples.append((array, label))
+                if samples:
+                    rng.shuffle(samples)
+                    active_writers.append([samples, 0])
 
-            for start in range(0, len(samples), self.batch_size):
-                chunk = samples[start:start + self.batch_size]
-                stacked = np.stack(
-                    [array for array, _ in chunk], axis=0
-                )
-                batch = (
-                    torch.from_numpy(stacked)
-                    .float()
-                    .unsqueeze(1)
-                    .div_(127.5)
-                    .sub_(1.0)
-                )
-                labels = torch.tensor(
-                    [label for _, label in chunk],
-                    dtype=torch.long,
-                )
-                yield batch, labels
+        def make_batch(chunk):
+            stacked = np.stack([array for array, _ in chunk], axis=0)
+            batch = (
+                torch.from_numpy(stacked)
+                .float()
+                .unsqueeze(1)
+                .div_(127.5)
+                .sub_(1.0)
+            )
+            labels = torch.tensor(
+                [label for _, label in chunk],
+                dtype=torch.long,
+            )
+            return batch, labels
+
+        batch_samples = []
+        refill_writers()
+        while active_writers:
+            for cursor in active_writers:
+                samples, sample_index = cursor
+                batch_samples.append(samples[sample_index])
+                cursor[1] = sample_index + 1
+                if len(batch_samples) == self.batch_size:
+                    yield make_batch(batch_samples)
+                    batch_samples = []
+            active_writers = [
+                cursor
+                for cursor in active_writers
+                if cursor[1] < len(cursor[0])
+            ]
+            refill_writers()
+        if batch_samples:
+            yield make_batch(batch_samples)
 
 
 def train_content_classifier(
@@ -340,6 +383,7 @@ def train_content_classifier(
         batch_size=batch_size,
         seed=seed,
         max_writers=max_writers,
+        num_workers=max(workers, 1),
     )
     pin_memory = device.type == "cuda"
     validation_loader = None

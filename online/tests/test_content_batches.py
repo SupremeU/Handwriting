@@ -6,7 +6,10 @@ from pathlib import Path
 import numpy as np
 from torch.utils.data import DataLoader
 
-from metrics.content_score import ContentTrainBatches
+from metrics.content_score import (
+    ContentTrainBatches,
+    gb2312_level1_characters,
+)
 
 
 class ContentTrainBatchesTest(unittest.TestCase):
@@ -43,6 +46,23 @@ class ContentTrainBatchesTest(unittest.TestCase):
             )
             self.assertEqual(dataset.num_samples, 2)
             self.assertEqual(len(dataset), 1)
+
+    def test_batches_mix_active_writers(self):
+        characters = gb2312_level1_characters()[:4]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = np.zeros((64, 64), dtype=np.uint8)
+            for writer, keys in enumerate(
+                (characters[:2], characters[2:])
+            ):
+                with (root / f"{writer}.pkl").open("wb") as file:
+                    pickle.dump({key: image for key in keys}, file)
+
+            dataset = ContentTrainBatches(root, batch_size=4)
+            batches = list(DataLoader(dataset, batch_size=None, num_workers=0))
+
+            self.assertEqual(len(batches), 1)
+            self.assertEqual(set(batches[0][1].tolist()), {0, 1, 2, 3})
 
 
 if __name__ == "__main__":
