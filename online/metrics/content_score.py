@@ -554,7 +554,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--pretrained-backbone",
         action="store_true",
-        help="Use ImageNet-pretrained ResNet18 layers for the classifier",
+        help="Use ImageNet-pretrained ResNet50 layers for the classifier",
     )
     parser.add_argument("--device", default=None)
     args = parser.parse_args()

@@ -17,7 +17,7 @@ from models.image_classifier import Content_Cls
 
 
 IMAGE_SIZE = 64
-BACKBONE_NAME = "resnet18"
+BACKBONE_NAME = "resnet50"
 ONLINE_DIR = Path(__file__).resolve().parents[1]
 IMAGE_TRANSFORM = transforms.Compose(
     [
@@ -79,15 +79,19 @@ def build_style_classifier(
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
     checkpoint_metadata = {}
+    backbone_name = BACKBONE_NAME
     if pretrained_model:
         state = torch.load(pretrained_model, map_location="cpu")
         if isinstance(state, dict) and "state_dict" in state:
             checkpoint_metadata = state
             if state.get("num_classes") is not None:
                 num_classes = int(state["num_classes"])
+            # Checkpoints saved before the backbone metadata was added were
+            # trained with ResNet18.
+            backbone_name = str(state.get("backbone", "resnet18"))
     model = Content_Cls(
         num_classes=num_classes,
-        backbone_name=BACKBONE_NAME,
+        backbone_name=backbone_name,
         pretrained_backbone=False,
     ).to(device)
     if pretrained_model:
@@ -468,7 +472,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--pretrained-backbone",
         action="store_true",
-        help="Use ImageNet-pretrained ResNet18 layers for the classifier",
+        help="Use ImageNet-pretrained ResNet50 layers for the classifier",
     )
     parser.add_argument("--device", default=None)
     args = parser.parse_args()

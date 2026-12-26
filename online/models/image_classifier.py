@@ -41,7 +41,7 @@ class Content_TR(nn.Module):
             1, 64, kernel_size=7, stride=2, padding=3, bias=False
         )
         if pretrained_backbone:
-            # Preserve the pretrained RGB filters when adapting ResNet18 to
+            # Preserve the pretrained RGB filters when adapting ResNet to
             # grayscale instead of silently replacing conv1 with random weights.
             with torch.no_grad():
                 input_conv.weight.copy_(
