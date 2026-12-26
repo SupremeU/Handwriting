@@ -19,6 +19,7 @@ from models.image_classifier import Content_Cls
 IMAGE_SIZE = 64
 BACKBONE_NAME = "resnet50"
 STYLE_SAMPLES = 15
+TRAIN_GROUP_SIZE = 10
 TRIPLET_MARGIN = 1.0
 ONLINE_DIR = Path(__file__).resolve().parents[1]
 IMAGE_TRANSFORM = transforms.Compose(
@@ -270,22 +271,34 @@ class StyleImageDataset(Dataset):
         return image, label
 
 
-class _PairedStyleDataset(Dataset):
-    """Group two images from the same writer for triplet training."""
+class _GroupedStyleDataset(Dataset):
+    """Group same-writer images for triplet and classification training."""
 
-    def __init__(self, dataset, *, indices=None, label_offset=0):
+    def __init__(
+        self,
+        dataset,
+        *,
+        indices=None,
+        label_offset=0,
+        group_size=TRAIN_GROUP_SIZE,
+    ):
         self.dataset = dataset
         self.label_offset = int(label_offset)
-        self.first_indices = array("I")
-        self.second_indices = array("I")
+        self.group_size = int(group_size)
+        if self.group_size < 2 or self.group_size % 2:
+            raise ValueError("group_size must be an even number >= 2")
+        self.member_indices = array("I")
         self.labels = array("I")
 
         if indices is None:
             for label in sorted(dataset.writer_ranges):
                 start, end = dataset.writer_ranges[label]
-                for index in range(start, end - 1, 2):
-                    self.first_indices.append(index)
-                    self.second_indices.append(index + 1)
+                for group_start in range(
+                    start, end - self.group_size + 1, self.group_size
+                ):
+                    self.member_indices.extend(
+                        range(group_start, group_start + self.group_size)
+                    )
                     self.labels.append(label + self.label_offset)
             return
 
@@ -294,39 +307,54 @@ class _PairedStyleDataset(Dataset):
             grouped[int(dataset.labels[index])].append(index)
         for label in sorted(grouped):
             grouped_indices = grouped[label]
-            for start in range(0, len(grouped_indices) - 1, 2):
-                self.first_indices.append(grouped_indices[start])
-                self.second_indices.append(grouped_indices[start + 1])
+            for start in range(
+                0,
+                len(grouped_indices) - self.group_size + 1,
+                self.group_size,
+            ):
+                self.member_indices.extend(
+                    grouped_indices[start : start + self.group_size]
+                )
                 self.labels.append(label + self.label_offset)
 
     def __len__(self):
         return len(self.labels)
 
     def __getitem__(self, index):
-        first_image, _ = self.dataset[int(self.first_indices[index])]
-        second_image, _ = self.dataset[int(self.second_indices[index])]
+        start = index * self.group_size
+        images = []
+        for member_index in self.member_indices[
+            start : start + self.group_size
+        ]:
+            image, _ = self.dataset[int(member_index)]
+            images.append(image)
         return (
-            torch.stack((first_image, second_image)),
+            torch.stack(images),
             torch.tensor(int(self.labels[index]), dtype=torch.long),
         )
 
 
-def _triplet_loss(anchor, positive, labels, criterion):
-    if labels.numel() < 2:
-        return anchor.new_zeros(())
+def _triplet_loss(group_embeddings, labels, criterion):
+    batch_size, group_size, channels = group_embeddings.shape
+    half = group_size // 2
+    if batch_size < 2 or half == 0:
+        return group_embeddings.new_zeros(())
     different_writer = labels[:, None] != labels[None, :]
     valid_rows = different_writer.any(dim=1)
     if not valid_rows.any():
-        return anchor.new_zeros(())
+        return group_embeddings.new_zeros(())
     scores = torch.rand(
-        labels.numel(), labels.numel(), device=anchor.device
+        batch_size, batch_size, device=group_embeddings.device
     ).masked_fill(~different_writer, -1)
-    negative_index = scores.argmax(dim=1)
-    return criterion(
-        anchor[valid_rows],
-        positive[valid_rows],
-        anchor[negative_index[valid_rows]],
-    )
+    negative_group = scores.argmax(dim=1)
+    anchor = group_embeddings[valid_rows, :half].reshape(-1, channels)
+    positive = group_embeddings[
+        valid_rows, half : 2 * half
+    ].reshape(-1, channels)
+    negative = group_embeddings[
+        negative_group[valid_rows], :half
+    ].reshape(-1, channels)
+    return criterion(anchor, positive, negative)
 
 
 def train_style_classifier(
@@ -335,7 +363,7 @@ def train_style_classifier(
     *,
     target_image_dir=None,
     epochs=30,
-    batch_size=64,
+    batch_size=16,
     learning_rate=3e-4,
     workers=8,
     validation_fraction=0.01,
@@ -377,8 +405,8 @@ def train_style_classifier(
         target_class_ids = tuple(range(target_offset, num_classes))
         train_dataset = ConcatDataset(
             [
-                _PairedStyleDataset(source_dataset),
-                _PairedStyleDataset(
+                _GroupedStyleDataset(source_dataset),
+                _GroupedStyleDataset(
                     target_dataset,
                     indices=target_train_indices,
                     label_offset=target_offset,
@@ -399,7 +427,9 @@ def train_style_classifier(
         else:
             train_indices = None
             validation_dataset = None
-        train_dataset = _PairedStyleDataset(dataset, indices=train_indices)
+        train_dataset = _GroupedStyleDataset(
+            dataset, indices=train_indices
+        )
         num_classes = dataset.num_classes
         target_class_ids = None
 
@@ -451,7 +481,6 @@ def train_style_classifier(
         model.train()
         train_correct = 0
         train_total = 0
-        train_pairs = 0
         train_loss = 0.0
         train_cls_loss = 0.0
         train_triplet_loss = 0.0
@@ -466,9 +495,8 @@ def train_style_classifier(
             images = images.to(device, non_blocking=True)
             labels = labels.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
-            pair_count = images.shape[1]
+            group_count = images.shape[1]
             flat_images = images.flatten(0, 1)
-            class_targets = labels.repeat_interleave(pair_count)
             with torch.autocast(
                 "cuda",
                 dtype=torch.bfloat16,
@@ -477,26 +505,27 @@ def train_style_classifier(
                 logits, embeddings = model.forward_with_features(
                     flat_images
                 )
-            classification_loss = F.cross_entropy(
-                logits.float(), class_targets
+            logits = logits.reshape(labels.numel(), group_count, -1)
+            embeddings = embeddings.reshape(
+                labels.numel(), group_count, -1
             )
-            anchor = embeddings[0::pair_count].float()
-            positive = embeddings[1::pair_count].float()
+            classification_loss = F.cross_entropy(
+                logits.float().mean(dim=1), labels
+            )
             triplet_loss = _triplet_loss(
-                anchor, positive, labels, triplet_criterion
+                embeddings.float(), labels, triplet_criterion
             )
             loss = classification_loss + triplet_loss
             loss.backward()
             optimizer.step()
 
             train_loss += loss.item() * labels.numel()
-            train_pairs += labels.numel()
             train_cls_loss += classification_loss.item() * labels.numel()
             train_triplet_loss += triplet_loss.item() * labels.numel()
             train_correct += (
-                logits.argmax(dim=1) == class_targets
+                logits.float().mean(dim=1).argmax(dim=1) == labels
             ).sum().item()
-            train_total += class_targets.numel()
+            train_total += labels.numel()
             progress.set_postfix(
                 loss=f"{loss.item():.4f}",
                 cls=f"{classification_loss.item():.4f}",
@@ -516,10 +545,10 @@ def train_style_classifier(
 
         print(
             f"epoch={epoch + 1} "
-            f"train_loss={train_loss / max(train_pairs, 1):.4f} "
-            f"cls_loss={train_cls_loss / max(train_pairs, 1):.4f} "
+            f"train_loss={train_loss / max(train_total, 1):.4f} "
+            f"cls_loss={train_cls_loss / max(train_total, 1):.4f} "
             f"triplet_loss="
-            f"{train_triplet_loss / max(train_pairs, 1):.4f} "
+            f"{train_triplet_loss / max(train_total, 1):.4f} "
             f"train_acc={train_correct / max(train_total, 1):.4f} "
             f"val_acc={validation_accuracy}",
             flush=True,
@@ -562,7 +591,7 @@ if __name__ == "__main__":
         ONLINE_DIR / "model_zoo" / "style_score.pth",
         target_image_dir=ONLINE_DIR / "online_data" / "test_img",
         epochs=30,
-        batch_size=64,
+        batch_size=16,
         learning_rate=3e-4,
         workers=8,
         validation_fraction=0.01,
