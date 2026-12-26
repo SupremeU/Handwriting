@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import ConcatDataset, DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import transforms
 from tqdm import tqdm
 
@@ -27,7 +27,7 @@ from models.image_classifier import Content_Cls
 
 
 IMAGE_SIZE = 64
-BACKBONE_NAME = "resnet50"
+BACKBONE_NAME = "resnet18"
 IMAGE_TRANSFORM = transforms.Compose(
     [
         transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
@@ -74,13 +74,6 @@ def build_style_classifier(
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
-    checkpoint_metadata = {}
-    if pretrained_model:
-        state = torch.load(pretrained_model, map_location="cpu")
-        if isinstance(state, dict) and "state_dict" in state:
-            checkpoint_metadata = state
-            if state.get("num_classes") is not None:
-                num_classes = int(state["num_classes"])
     model = Content_Cls(
         num_classes=num_classes,
         in_channels=3,
@@ -89,10 +82,6 @@ def build_style_classifier(
     ).to(device)
     if pretrained_model:
         _load_checkpoint(model, pretrained_model)
-    target_class_ids = checkpoint_metadata.get("target_class_ids")
-    model.target_class_ids = (
-        tuple(target_class_ids) if target_class_ids else None
-    )
     return model.eval()
 
 
@@ -143,12 +132,6 @@ def evaluate_style_score(model, data_loader, device=None):
                     f"Expected image shape [B, C, H, W] or "
                     f"[B, K, C, H, W], got {images.shape}"
                 )
-            target_class_ids = getattr(model, "target_class_ids", None)
-            if target_class_ids is not None:
-                class_index = torch.tensor(
-                    target_class_ids, dtype=torch.long, device=logits.device
-                )
-                logits = logits.index_select(-1, class_index)
             metric.update(logits, labels.to(device))
     finally:
         model.train(was_training)
@@ -203,20 +186,6 @@ class LmdbStyleDataset(Dataset):
         return _read_lmdb_image(self._get_env(), key), label
 
 
-class _OffsetLabelDataset(Dataset):
-    def __init__(self, dataset, indices, label_offset):
-        self.dataset = dataset
-        self.indices = list(indices)
-        self.label_offset = int(label_offset)
-
-    def __len__(self):
-        return len(self.indices)
-
-    def __getitem__(self, index):
-        image, label = self.dataset[self.indices[index]]
-        return image, label + self.label_offset
-
-
 def _stratified_split(labels, validation_fraction, seed):
     rng = random.Random(seed)
     grouped = defaultdict(list)
@@ -259,46 +228,16 @@ def train_style_classifier(
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
 
-    data_dir = Path(data_dir)
-    if (data_dir / "train").is_dir() and (data_dir / "test").is_dir():
-        source_dataset = LmdbStyleDataset(
-            data_dir / "train", max_writers=max_writers
+    dataset = LmdbStyleDataset(data_dir, max_writers=max_writers)
+    if validation_fraction > 0 and len(dataset) > 1:
+        train_indices, validation_indices = _stratified_split(
+            dataset.labels, validation_fraction, seed
         )
-        target_dataset = LmdbStyleDataset(data_dir / "test")
-        if validation_fraction > 0 and len(target_dataset) > 1:
-            target_train_indices, validation_indices = _stratified_split(
-                target_dataset.labels, validation_fraction, seed
-            )
-            validation_dataset = Subset(target_dataset, validation_indices)
-        else:
-            target_train_indices = list(range(len(target_dataset)))
-            validation_dataset = None
-        target_offset = source_dataset.num_classes
-        train_dataset = ConcatDataset(
-            [
-                source_dataset,
-                _OffsetLabelDataset(
-                    target_dataset, target_train_indices, target_offset
-                ),
-            ]
-        )
-        num_classes = target_offset + target_dataset.num_classes
-        target_class_ids = tuple(
-            range(target_offset, num_classes)
-        )
+        train_dataset = Subset(dataset, train_indices)
+        validation_dataset = Subset(dataset, validation_indices)
     else:
-        dataset = LmdbStyleDataset(data_dir, max_writers=max_writers)
-        if validation_fraction > 0 and len(dataset) > 1:
-            train_indices, validation_indices = _stratified_split(
-                dataset.labels, validation_fraction, seed
-            )
-            train_dataset = Subset(dataset, train_indices)
-            validation_dataset = Subset(dataset, validation_indices)
-        else:
-            train_dataset = dataset
-            validation_dataset = None
-        num_classes = dataset.num_classes
-        target_class_ids = None
+        train_dataset = dataset
+        validation_dataset = None
 
     common = dict(
         batch_size=batch_size,
@@ -314,12 +253,11 @@ def train_style_classifier(
     )
 
     model = Content_Cls(
-        num_classes=num_classes,
+        num_classes=dataset.num_classes,
         in_channels=3,
         backbone_name=BACKBONE_NAME,
         pretrained_backbone=pretrained_backbone,
     ).to(device)
-    model.target_class_ids = target_class_ids
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=learning_rate, weight_decay=1e-4
     )
@@ -394,14 +332,9 @@ def train_style_classifier(
         )
         checkpoint = {
             "state_dict": model.state_dict(),
-            "num_classes": num_classes,
+            "num_classes": dataset.num_classes,
             "in_channels": 3,
             "backbone": BACKBONE_NAME,
-            "target_class_ids": (
-                list(target_class_ids)
-                if target_class_ids is not None
-                else None
-            ),
             "image_size": IMAGE_SIZE,
             "epoch": epoch + 1,
             "val_accuracy": validation_accuracy,
@@ -473,7 +406,7 @@ def compute_style_score(
 
 if __name__ == "__main__":
     train_style_classifier(
-        OFFLINE_DIR / "offline_data",
+        OFFLINE_DIR / "offline_data" / "test",
         OFFLINE_DIR / "model_zoo" / "style_score.pth",
         epochs=30,
         batch_size=128,
