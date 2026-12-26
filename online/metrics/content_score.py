@@ -1,4 +1,5 @@
 import argparse
+import math
 import pickle
 import random
 from collections import defaultdict
@@ -243,9 +244,22 @@ class ContentTrainBatches(IterableDataset):
         self.batch_size = batch_size
         self.seed = seed
         self.epoch = 0
+        self.num_samples = 0
+        self.total_batches = 0
+        for path in self.paths:
+            with path.open("rb") as file:
+                images = pickle.load(file)
+            count = sum(
+                character in self.char_to_id for character in images
+            )
+            self.num_samples += count
+            self.total_batches += math.ceil(count / self.batch_size)
 
     def set_epoch(self, epoch):
         self.epoch = epoch
+
+    def __len__(self):
+        return self.total_batches
 
     def __iter__(self):
         worker_info = torch.utils.data.get_worker_info()
@@ -381,6 +395,7 @@ def train_content_classifier(
         progress = tqdm(
             train_loader,
             desc=f"Content {epoch + 1}/{epochs}",
+            unit="batch",
             dynamic_ncols=True,
         )
         for images, labels in progress:
