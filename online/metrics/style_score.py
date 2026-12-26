@@ -1,4 +1,3 @@
-import argparse
 import pickle
 import random
 from collections import defaultdict
@@ -444,47 +443,19 @@ def train_style_classifier(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--image-dir",
-        type=Path,
-        default=ONLINE_DIR / "online_data" / "train_img",
-    )
-    parser.add_argument(
-        "--target-image-dir",
-        type=Path,
-        default=ONLINE_DIR / "online_data" / "test_img",
-    )
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--save-every", type=int, default=5)
-    parser.add_argument("--validation-fraction", type=float, default=0.01)
-    parser.add_argument("--seed", type=int, default=1001)
-    parser.add_argument("--max-writers", type=int, default=None)
-    parser.add_argument("--max-samples", type=int, default=None)
-    parser.add_argument(
-        "--pretrained-backbone",
-        action="store_true",
-        help="Use ImageNet-pretrained ResNet50 layers for the classifier",
-    )
-    parser.add_argument("--device", default=None)
-    args = parser.parse_args()
     train_style_classifier(
-        args.image_dir,
-        args.output,
-        target_image_dir=args.target_image_dir,
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        learning_rate=args.lr,
-        workers=args.workers,
-        validation_fraction=args.validation_fraction,
-        seed=args.seed,
-        device=args.device,
-        max_writers=args.max_writers,
-        max_samples=args.max_samples,
-        pretrained_backbone=args.pretrained_backbone,
-        save_every=args.save_every,
+        ONLINE_DIR / "online_data" / "train_img",
+        ONLINE_DIR / "model_zoo" / "style_score.pth",
+        target_image_dir=ONLINE_DIR / "online_data" / "test_img",
+        epochs=30,
+        batch_size=128,
+        learning_rate=3e-4,
+        workers=8,
+        validation_fraction=0.01,
+        seed=1001,
+        device=None,
+        max_writers=None,
+        max_samples=None,
+        pretrained_backbone=False,
+        save_every=5,
     )

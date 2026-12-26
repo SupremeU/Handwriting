@@ -1,4 +1,3 @@
-import argparse
 import io
 import os
 import pickle
@@ -473,42 +472,17 @@ def compute_style_score(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--data-dir",
-        type=Path,
-        default=OFFLINE_DIR / "offline_data",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=OFFLINE_DIR / "model_zoo" / "style_score.pth",
-    )
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--save-every", type=int, default=5)
-    parser.add_argument("--validation-fraction", type=float, default=0.01)
-    parser.add_argument("--seed", type=int, default=1001)
-    parser.add_argument("--max-writers", type=int, default=None)
-    parser.add_argument(
-        "--pretrained-backbone",
-        action="store_true",
-    )
-    parser.add_argument("--device", default=None)
-    args = parser.parse_args()
     train_style_classifier(
-        args.data_dir,
-        args.output,
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        learning_rate=args.lr,
-        workers=args.workers,
-        validation_fraction=args.validation_fraction,
-        seed=args.seed,
-        device=args.device,
-        max_writers=args.max_writers,
-        pretrained_backbone=args.pretrained_backbone,
-        save_every=args.save_every,
+        OFFLINE_DIR / "offline_data",
+        OFFLINE_DIR / "model_zoo" / "style_score.pth",
+        epochs=30,
+        batch_size=128,
+        learning_rate=3e-4,
+        workers=8,
+        validation_fraction=0.01,
+        seed=1001,
+        device=None,
+        max_writers=None,
+        pretrained_backbone=False,
+        save_every=5,
     )
