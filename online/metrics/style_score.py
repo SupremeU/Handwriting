@@ -53,7 +53,7 @@ def _stratified_split(labels, validation_fraction, seed):
 def _load_checkpoint(model, path):
     state = torch.load(path, map_location="cpu")
     if isinstance(state, dict) and "state_dict" in state:
-        expected_backbone = state.get("backbone", "resnet18")
+        expected_backbone = state.get("backbone", BACKBONE_NAME)
         if expected_backbone != model.backbone_name:
             raise ValueError(
                 f"Checkpoint expects {expected_backbone}, "
@@ -79,19 +79,15 @@ def build_style_classifier(
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
     checkpoint_metadata = {}
-    backbone_name = BACKBONE_NAME
     if pretrained_model:
         state = torch.load(pretrained_model, map_location="cpu")
         if isinstance(state, dict) and "state_dict" in state:
             checkpoint_metadata = state
             if state.get("num_classes") is not None:
                 num_classes = int(state["num_classes"])
-            # Checkpoints saved before the backbone metadata was added were
-            # trained with ResNet18.
-            backbone_name = str(state.get("backbone", "resnet18"))
     model = Content_Cls(
         num_classes=num_classes,
-        backbone_name=backbone_name,
+        backbone_name=BACKBONE_NAME,
         pretrained_backbone=False,
     ).to(device)
     if pretrained_model:
