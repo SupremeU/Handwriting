@@ -32,18 +32,43 @@ LATEX_TOKEN_ALIASES = {
     r"\to": r"\rightarrow",
     r"\longrightarrow": r"\rightarrow",
     r"\le": r"\leq",
+    r"\leqslant": r"\leq",
     r"\ge": r"\geq",
+    r"\geqslant": r"\geq",
     r"\ne": r"\neq",
+    r"\vert": "|",
+    r"\lvert": "|",
+    r"\rvert": "|",
+    r"\mid": "|",
+    r"\Vert": r"\|",
+    r"\lVert": r"\|",
+    r"\rVert": r"\|",
     r"\lbrack": "[",
     r"\rbrack": "]",
+    r"\lbrace": r"\{",
+    r"\rbrace": r"\}",
     r"\widehat": r"\hat",
     r"\widetilde": r"\tilde",
     r"\dfrac": r"\frac",
     r"\tfrac": r"\frac",
     r"\cfrac": r"\frac",
+    r"\ast": "*",
+    r"\colon": ":",
+    "'": r"\prime",
     "<": r"\lt",
     ">": r"\gt",
-    "∣": r"\mid",
+    "∣": "|",
+}
+# A few CROHME captions omitted the required separator after ``\gt`` or
+# ``\lt``.  Keep this list exact: a general prefix split would corrupt valid
+# commands such as ``\gtrsim``.
+LATEX_TOKEN_EXPANSIONS = {
+    r"\gtM": (r"\gt", "M"),
+    r"\gtp": (r"\gt", "p"),
+    r"\gty": (r"\gt", "y"),
+    r"\ltN": (r"\lt", "N"),
+    r"\ltl": (r"\lt", "l"),
+    r"\ltq": (r"\lt", "q"),
 }
 LATEX_DELIMITER_SIZING_COMMANDS = {
     r"\left",
@@ -69,6 +94,37 @@ LATEX_DROPPED_STYLE_COMMANDS = {
     r"\textstyle",
     r"\scriptstyle",
     r"\scriptscriptstyle",
+}
+# These commands change typography or create a text box, but they are not
+# symbol nodes in the CROHME/MathWriting label graph.  Their argument content
+# remains part of the expression while the wrapper and its braces are removed.
+LATEX_DROPPED_WRAPPER_COMMANDS = {
+    r"\bf",
+    r"\boldsymbol",
+    r"\emph",
+    r"\mathbb",
+    r"\mathbf",
+    r"\mathbin",
+    r"\mathcal",
+    r"\mathfrak",
+    r"\mathit",
+    r"\mathop",
+    r"\mathrm",
+    r"\mathsf",
+    r"\mbox",
+    r"\operatorname",
+    r"\pmb",
+    r"\smash",
+    r"\text",
+    r"\textbf",
+    r"\textit",
+    r"\textmd",
+    r"\textnormal",
+    r"\textrm",
+    r"\textsc",
+    r"\textsf",
+    r"\texttt",
+    r"\textup",
 }
 LATEX_INVISIBLE_SPACING = {
     "\\",
@@ -235,6 +291,19 @@ def _canonicalize_tokens(tokens: Sequence[str]) -> list[str]:
                 index += 1
             continue
         if token in LATEX_DROPPED_STYLE_COMMANDS:
+            continue
+
+        if token in LATEX_DROPPED_WRAPPER_COMMANDS:
+            if index < len(tokens) and tokens[index] == "{":
+                end = _matching_brace_end(tokens, index)
+                if end is not None:
+                    cleaned.extend(_canonicalize_tokens(tokens[index + 1 : end]))
+                    index = end + 1
+            continue
+
+        expansion = LATEX_TOKEN_EXPANSIONS.get(token)
+        if expansion is not None:
+            cleaned.extend(LATEX_TOKEN_ALIASES.get(part, part) for part in expansion)
             continue
 
         cleaned.append(LATEX_TOKEN_ALIASES.get(token, token))
@@ -481,7 +550,7 @@ def evaluate_predictions(
     )
     result = metrics.as_dict()
     result["protocol"] = protocol
-    result["latex_normalization"] = "canonical-token-v1"
+    result["latex_normalization"] = "canonical-token-v2"
     print(f"Samples: {metrics.sample_count}")
     print(f"Protocol: {protocol} (count_eos={metrics.count_eos})")
     print(
