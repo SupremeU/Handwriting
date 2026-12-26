@@ -212,6 +212,8 @@ def train_style_classifier(
     pretrained_backbone=False,
     save_every=5,
 ):
+    if not 0 <= validation_fraction <= 1:
+        raise ValueError("validation_fraction must be between 0 and 1")
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)

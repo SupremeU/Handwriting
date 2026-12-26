@@ -363,13 +363,15 @@ def train_content_classifier(
     batch_size=128,
     learning_rate=1e-3,
     workers=8,
-    validation_fraction=0.05,
+    validation_fraction=1.0,
     seed=1001,
     device=None,
     max_writers=None,
     pretrained_backbone=False,
     save_every=5,
 ):
+    if not 0 <= validation_fraction <= 1:
+        raise ValueError("validation_fraction must be between 0 and 1")
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
@@ -493,6 +495,7 @@ def train_content_classifier(
         checkpoint = {
             "state_dict": model.state_dict(),
             "num_classes": train_dataset.num_classes,
+            "in_channels": 1,
             "image_size": IMAGE_SIZE,
             "epoch": epoch + 1,
             "val_accuracy": validation_accuracy,
@@ -535,7 +538,7 @@ if __name__ == "__main__":
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--save-every", type=int, default=5)
-    parser.add_argument("--validation-fraction", type=float, default=0.05)
+    parser.add_argument("--validation-fraction", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=1001)
     parser.add_argument("--max-writers", type=int, default=None)
     parser.add_argument(

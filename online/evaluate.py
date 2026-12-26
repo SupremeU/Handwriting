@@ -162,7 +162,7 @@ def evaluate_style(data_path, opt, device, checkpoint):
         num_workers=8,
     )
     model = build_style_classifier(
-        test_dataset.num_class,
+        test_dataset.num_classes,
         pretrained_model=checkpoint,
         device=device,
     )

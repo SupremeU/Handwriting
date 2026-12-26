@@ -213,13 +213,15 @@ def train_content_classifier(
     batch_size=128,
     learning_rate=1e-3,
     workers=8,
-    validation_fraction=0.05,
+    validation_fraction=1.0,
     seed=1001,
     device=None,
     max_writers=None,
     pretrained_backbone=False,
     save_every=5,
 ):
+    if not 0 <= validation_fraction <= 1:
+        raise ValueError("validation_fraction must be between 0 and 1")
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
@@ -231,16 +233,18 @@ def train_content_classifier(
     train_dataset = LmdbContentDataset(
         data_dir / "train", max_writers=max_writers
     )
-    validation_full = LmdbContentDataset(data_dir / "test")
-    if validation_fraction >= 1:
-        validation_dataset = validation_full
-    else:
-        _, validation_indices = _stratified_split(
-            validation_full.labels, validation_fraction, seed
-        )
-        validation_dataset = Subset(
-            validation_full, validation_indices
-        )
+    validation_dataset = None
+    if validation_fraction > 0:
+        validation_full = LmdbContentDataset(data_dir / "test")
+        if validation_fraction == 1:
+            validation_dataset = validation_full
+        else:
+            _, validation_indices = _stratified_split(
+                validation_full.labels, validation_fraction, seed
+            )
+            validation_dataset = Subset(
+                validation_full, validation_indices
+            )
 
     common = dict(
         batch_size=batch_size,
@@ -251,8 +255,10 @@ def train_content_classifier(
     train_loader = DataLoader(
         train_dataset, shuffle=True, **common
     )
-    validation_loader = DataLoader(
-        validation_dataset, shuffle=False, **common
+    validation_loader = (
+        DataLoader(validation_dataset, shuffle=False, **common)
+        if validation_dataset is not None
+        else None
     )
 
     model = Content_Cls(
@@ -316,9 +322,14 @@ def train_content_classifier(
             )
         scheduler.step()
 
-        validation_accuracy = evaluate_content_score(
-            model, validation_loader, device
-        )
+        validation_accuracy = None
+        if validation_loader is not None:
+            validation_accuracy = evaluate_content_score(
+                model, validation_loader, device
+            )
+            score = validation_accuracy
+        else:
+            score = correct / max(total, 1)
         print(
             f"epoch={epoch + 1} "
             f"loss={total_loss / max(total, 1):.4f} "
@@ -344,8 +355,8 @@ def train_content_classifier(
             )
             torch.save(checkpoint, epoch_path)
             print(f"saved epoch checkpoint: {epoch_path}", flush=True)
-        if validation_accuracy > best_accuracy:
-            best_accuracy = validation_accuracy
+        if score > best_accuracy:
+            best_accuracy = score
             torch.save(checkpoint, output_path)
             print(f"saved best checkpoint: {output_path}", flush=True)
     return best_accuracy
@@ -421,7 +432,7 @@ if __name__ == "__main__":
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--save-every", type=int, default=5)
-    parser.add_argument("--validation-fraction", type=float, default=0.05)
+    parser.add_argument("--validation-fraction", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=1001)
     parser.add_argument("--max-writers", type=int, default=None)
     parser.add_argument(

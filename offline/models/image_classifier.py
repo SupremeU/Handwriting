@@ -26,15 +26,28 @@ class Content_TR(nn.Module):
         else:
             weights = None
         backbone = models.resnet18(weights=weights)
-        self.feature_encoder = nn.Sequential(
-            nn.Conv2d(
+        if in_channels == 3:
+            input_conv = backbone.conv1
+        else:
+            input_conv = nn.Conv2d(
                 in_channels,
                 64,
                 kernel_size=7,
                 stride=2,
                 padding=3,
                 bias=False,
-            ),
+            )
+            if pretrained_backbone:
+                if in_channels != 1:
+                    raise ValueError(
+                        "A pretrained ResNet18 input layer supports 1 or 3 channels"
+                    )
+                with torch.no_grad():
+                    input_conv.weight.copy_(
+                        backbone.conv1.weight.mean(dim=1, keepdim=True)
+                    )
+        self.feature_encoder = nn.Sequential(
+            input_conv,
             *list(backbone.children())[1:-2],
         )
         self.projection = (

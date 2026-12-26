@@ -25,8 +25,18 @@ class Content_TR(nn.Module):
         else:
             weights = None
         backbone = models.resnet18(weights=weights)
+        input_conv = nn.Conv2d(
+            1, 64, kernel_size=7, stride=2, padding=3, bias=False
+        )
+        if pretrained_backbone:
+            # Preserve the pretrained RGB filters when adapting ResNet18 to
+            # grayscale instead of silently replacing conv1 with random weights.
+            with torch.no_grad():
+                input_conv.weight.copy_(
+                    backbone.conv1.weight.mean(dim=1, keepdim=True)
+                )
         self.feature_encoder = nn.Sequential(
-            nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False),
+            input_conv,
             *list(backbone.children())[1:-2],
         )
         self.projection = (
