@@ -18,8 +18,8 @@ from models.image_classifier import Content_Cls
 
 IMAGE_SIZE = 64
 BACKBONE_NAME = "resnet50"
-STYLE_SAMPLES = 5
 TRAIN_GROUP_SIZE = 10
+STYLE_GROUP_SIZE = 5
 TRIPLET_MARGIN = 1.0
 ONLINE_DIR = Path(__file__).resolve().parents[1]
 IMAGE_TRANSFORM = transforms.Compose(
@@ -125,14 +125,14 @@ class StyleScore:
 
 
 class GeneratedStyleImageDataset(Dataset):
-    """Group generated images into fixed-size writer samples."""
+    """Five-image writer groups from the complete 60x3755 grid."""
 
     def __init__(
         self,
         image_dir,
         *,
-        require_complete=False,
-        samples_per_writer=STYLE_SAMPLES,
+        require_complete=True,
+        group_size=STYLE_GROUP_SIZE,
     ):
         self.grid = GeneratedImageGrid(
             image_dir, require_complete=require_complete
@@ -141,29 +141,20 @@ class GeneratedStyleImageDataset(Dataset):
         for path, writer_id, _ in self.grid.samples:
             grouped[writer_id].append(path)
 
+        self.group_size = int(group_size)
         self.samples = []
         for writer_id in range(len(self.grid.writer_ids)):
             paths = grouped[writer_id]
-            if len(paths) < samples_per_writer:
+            if len(paths) % self.group_size:
                 raise ValueError(
-                    f"Writer {writer_id} has {len(paths)} generated images; "
-                    f"Style_score needs at least {samples_per_writer}"
+                    f"Writer {writer_id} has {len(paths)} images; "
+                    f"expected groups of {self.group_size}"
                 )
-            self.samples.append(
-                (self._evenly_spaced(paths, samples_per_writer), writer_id)
-            )
-        self.samples_per_writer = samples_per_writer
+            for start in range(0, len(paths), self.group_size):
+                self.samples.append(
+                    (paths[start : start + self.group_size], writer_id)
+                )
         self.num_classes = len(self.grid.writer_ids)
-
-    @staticmethod
-    def _evenly_spaced(items, count):
-        if count == 1:
-            return [items[0]]
-        indices = [
-            round(index * (len(items) - 1) / (count - 1))
-            for index in range(count)
-        ]
-        return [items[index] for index in indices]
 
     def __len__(self):
         return len(self.samples)
