@@ -442,12 +442,10 @@ def main() -> int:
     if "all" in metrics:
         metrics = ["style", "content"]
     metrics = list(dict.fromkeys(metrics))
-    if args.max_images is not None and any(
-        name in {"style", "content"} for name in metrics
-    ):
+    if args.max_images is not None and "content" in metrics:
         print(
-            "ERROR: Style and Content require the complete 60x3755 grid; "
-            "--max-images cannot be used with them",
+            "ERROR: Content_score requires the complete 60x3755 grid; "
+            "--max-images cannot be used with it",
             file=sys.stderr,
         )
         return 2

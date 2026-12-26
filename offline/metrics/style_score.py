@@ -28,6 +28,7 @@ from models.image_classifier import Content_Cls
 
 IMAGE_SIZE = 64
 BACKBONE_NAME = "resnet18"
+STYLE_SAMPLES = 15
 IMAGE_TRANSFORM = transforms.Compose(
     [
         transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
@@ -357,23 +358,53 @@ def train_style_classifier(
 
 
 class FilePathStyleDataset(Dataset):
-    def __init__(self, files, *, require_complete=True):
+    def __init__(
+        self,
+        files,
+        *,
+        require_complete=False,
+        samples_per_writer=STYLE_SAMPLES,
+    ):
         self.grid = GeneratedImageGrid(
             files, require_complete=require_complete
         )
-        self.samples = [
-            (path, writer_id)
-            for path, writer_id, _ in self.grid.samples
+        grouped = defaultdict(list)
+        for path, writer_id, _ in self.grid.samples:
+            grouped[writer_id].append(path)
+
+        self.samples = []
+        for writer_id in range(len(self.grid.writer_ids)):
+            paths = grouped[writer_id]
+            if len(paths) < samples_per_writer:
+                raise ValueError(
+                    f"Writer {writer_id} has {len(paths)} generated images; "
+                    f"Style_score needs at least {samples_per_writer}"
+                )
+            self.samples.append(
+                (self._evenly_spaced(paths, samples_per_writer), writer_id)
+            )
+        self.samples_per_writer = samples_per_writer
+
+    @staticmethod
+    def _evenly_spaced(items, count):
+        if count == 1:
+            return [items[0]]
+        indices = [
+            round(index * (len(items) - 1) / (count - 1))
+            for index in range(count)
         ]
+        return [items[index] for index in indices]
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, index):
-        path, label = self.samples[index]
-        with Image.open(path) as image:
-            image = IMAGE_TRANSFORM(image.convert("RGB"))
-        return image, label
+        paths, label = self.samples[index]
+        images = []
+        for path in paths:
+            with Image.open(path) as image:
+                images.append(IMAGE_TRANSFORM(image.convert("RGB")))
+        return torch.stack(images), torch.tensor(label, dtype=torch.long)
 
 
 @torch.no_grad()
@@ -384,8 +415,13 @@ def compute_style_score(
     *,
     batch_size=32,
     num_workers=4,
+    samples_per_writer=STYLE_SAMPLES,
 ):
-    dataset = FilePathStyleDataset(files, require_complete=True)
+    dataset = FilePathStyleDataset(
+        files,
+        require_complete=False,
+        samples_per_writer=samples_per_writer,
+    )
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
@@ -397,7 +433,8 @@ def compute_style_score(
     return {
         "accuracy": accuracy,
         "correct": round(accuracy * len(dataset)),
-        "images": len(dataset),
+        "images": len(dataset) * samples_per_writer,
+        "images_per_writer": samples_per_writer,
         "writers": len(dataset.grid.writer_ids),
         "characters": len(dataset.grid.characters),
         "classes": 60,

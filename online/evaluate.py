@@ -145,12 +145,12 @@ def evaluate_dtw(data_path, opt, device):
 def evaluate_style(data_path, opt, device, checkpoint):
     test_dataset = GeneratedStyleImageDataset(
         data_path / "sample",
-        require_complete=True,
+        require_complete=False,
     )
     print(
-        "Style_score: complete grid = "
-        f"{len(test_dataset.grid.writer_ids)}x"
-        f"{len(test_dataset.grid.characters)} = {len(test_dataset)}",
+        "Style_score: writers = "
+        f"{len(test_dataset.grid.writer_ids)}, "
+        f"images_per_writer = {test_dataset.samples_per_writer}",
         flush=True,
     )
     test_loader = torch.utils.data.DataLoader(

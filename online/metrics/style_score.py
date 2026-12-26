@@ -17,6 +17,7 @@ from models.image_classifier import Content_Cls
 
 IMAGE_SIZE = 64
 BACKBONE_NAME = "resnet18"
+STYLE_SAMPLES = 15
 ONLINE_DIR = Path(__file__).resolve().parents[1]
 IMAGE_TRANSFORM = transforms.Compose(
     [
@@ -110,26 +111,56 @@ class StyleScore:
 
 
 class GeneratedStyleImageDataset(Dataset):
-    """All images in the deterministic 60-writer by 3755-character grid."""
+    """Group generated images into fixed-size writer samples."""
 
-    def __init__(self, image_dir, *, require_complete=True):
+    def __init__(
+        self,
+        image_dir,
+        *,
+        require_complete=False,
+        samples_per_writer=STYLE_SAMPLES,
+    ):
         self.grid = GeneratedImageGrid(
             image_dir, require_complete=require_complete
         )
-        self.samples = [
-            (path, writer_id)
-            for path, writer_id, _ in self.grid.samples
-        ]
+        grouped = defaultdict(list)
+        for path, writer_id, _ in self.grid.samples:
+            grouped[writer_id].append(path)
+
+        self.samples = []
+        for writer_id in range(len(self.grid.writer_ids)):
+            paths = grouped[writer_id]
+            if len(paths) < samples_per_writer:
+                raise ValueError(
+                    f"Writer {writer_id} has {len(paths)} generated images; "
+                    f"Style_score needs at least {samples_per_writer}"
+                )
+            self.samples.append(
+                (self._evenly_spaced(paths, samples_per_writer), writer_id)
+            )
+        self.samples_per_writer = samples_per_writer
         self.num_classes = len(self.grid.writer_ids)
+
+    @staticmethod
+    def _evenly_spaced(items, count):
+        if count == 1:
+            return [items[0]]
+        indices = [
+            round(index * (len(items) - 1) / (count - 1))
+            for index in range(count)
+        ]
+        return [items[index] for index in indices]
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, index):
-        path, label = self.samples[index]
-        with Image.open(path) as image:
-            image = IMAGE_TRANSFORM(image.convert("L"))
-        return image, label
+        paths, label = self.samples[index]
+        images = []
+        for path in paths:
+            with Image.open(path) as image:
+                images.append(IMAGE_TRANSFORM(image.convert("L")))
+        return torch.stack(images), torch.tensor(label, dtype=torch.long)
 
 
 @torch.no_grad()
@@ -145,17 +176,20 @@ def evaluate_style_score(model, data_loader, device=None):
             images = images.to(device)
             if images.ndim == 3:
                 images = images.unsqueeze(1)
-            if images.ndim != 4:
-                raise ValueError(
-                    f"Expected image shape [B, K, H, W], got {images.shape}"
-                )
-            batch, group_size, height, width = images.shape
-            if group_size == 1:
+            if images.ndim == 4:
                 logits = model(images)
-            else:
+            elif images.ndim == 5:
+                batch, group_size, channels, height, width = images.shape
                 logits = model(
-                    images.reshape(batch * group_size, 1, height, width)
+                    images.reshape(
+                        batch * group_size, channels, height, width
+                    )
                 ).reshape(batch, group_size, -1)
+            else:
+                raise ValueError(
+                    f"Expected image shape [B, C, H, W] or "
+                    f"[B, K, C, H, W], got {images.shape}"
+                )
             metric.update(logits, labels.to(device))
     finally:
         model.train(was_training)
