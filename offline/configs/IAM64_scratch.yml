@@ -37,7 +37,7 @@ test:
   validation_sampling_steps: 20
 
 data_loader:
-  num_samples: 5
+  num_samples: 15
   num_workers: 8
   data_dir: offline_data
 

@@ -53,7 +53,7 @@ cfg = AttrDict(
     ),
     data_loader=AttrDict(
         num_workers=8,
-        num_samples=5,
+        num_samples=15,
         data_dir=str(PROJECT_DIR / "offline_data"),
     ),
     vae=AttrDict(

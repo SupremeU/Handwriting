@@ -28,6 +28,6 @@ test:
   max_len: 400
 
 data_loader:
-  num_samples: 5
+  num_samples: 15
   num_workers: 8
   data_dir: online_data
