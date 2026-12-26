@@ -29,7 +29,7 @@ from models.image_classifier import Content_Cls
 
 IMAGE_SIZE = 64
 BACKBONE_NAME = "resnet50"
-STYLE_SAMPLES = 15
+STYLE_SAMPLES = 5
 TRAIN_GROUP_SIZE = 10
 TRIPLET_MARGIN = 1.0
 IMAGE_TRANSFORM = transforms.Compose(
