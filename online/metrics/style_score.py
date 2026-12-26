@@ -211,7 +211,7 @@ def train_style_classifier(
     *,
     epochs=30,
     batch_size=128,
-    learning_rate=1e-3,
+    learning_rate=3e-4,
     workers=8,
     validation_fraction=0.05,
     seed=1001,
@@ -374,7 +374,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--save-every", type=int, default=5)
     parser.add_argument("--validation-fraction", type=float, default=0.05)
