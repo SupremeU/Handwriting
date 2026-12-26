@@ -149,6 +149,152 @@ class ScriptDataset(Dataset):
         }
 
 
+def _gb2312_level1_characters():
+    characters = []
+    for high in range(0xB0, 0xD8):
+        for low in range(0xA1, 0xFF):
+            if high == 0xD7 and low > 0xF9:
+                break
+            characters.append(bytes([high, low]).decode("gb2312"))
+    return characters
+
+
+class EvaluationGridDataset(Dataset):
+    """Deterministic 60-writer by 3755-character metric generation grid."""
+
+    def __init__(self):
+        self.num_sample = cfg.data_loader.num_samples
+        self.root = Path(cfg.data_loader.data_dir)
+        self.img_path = self.root / "test_img"
+        self.traj_path = self.root / "test_traj"
+        self.all_character = _gb2312_level1_characters()
+        self.character_to_id = {
+            character: index
+            for index, character in enumerate(self.all_character)
+        }
+
+        image_paths = {
+            int(path.stem): path
+            for path in self.img_path.glob("*.pkl")
+            if path.stem.isdigit()
+        }
+        expected_writers = set(range(60))
+        if set(image_paths) != expected_writers:
+            missing = sorted(expected_writers - set(image_paths))
+            unexpected = sorted(set(image_paths) - expected_writers)
+            raise ValueError(
+                "Metric grid requires test writers 0..59: "
+                f"missing={missing}, unexpected={unexpected}"
+            )
+        self.writer_ids = tuple(range(60))
+        self.image_paths = image_paths
+        self.trajectory_paths = {
+            int(path.stem): path
+            for path in self.traj_path.glob("*.pkl")
+            if path.stem.isdigit()
+        }
+
+        self.style_orders = {}
+        for writer_id in self.writer_ids:
+            with self.image_paths[writer_id].open("rb") as file:
+                writer_images = pickle.load(file)
+            available = sorted(
+                set(writer_images).intersection(self.character_to_id)
+            )
+            if len(available) <= self.num_sample:
+                raise ValueError(
+                    f"Writer {writer_id} has only {len(available)} style "
+                    f"images; need more than {self.num_sample}"
+                )
+            rng = random.Random(cfg.train.seed + writer_id * 100003)
+            rng.shuffle(available)
+            self.style_orders[writer_id] = available
+
+        self._cached_writer_id = None
+        self._cached_images = None
+        self._cached_trajectories = None
+        self._cached_style_inputs = {}
+
+    def __len__(self):
+        return len(self.writer_ids) * len(self.all_character)
+
+    def _load_writer(self, writer_id):
+        if writer_id == self._cached_writer_id:
+            return
+        with self.image_paths[writer_id].open("rb") as file:
+            self._cached_images = pickle.load(file)
+        trajectory_path = self.trajectory_paths.get(writer_id)
+        if trajectory_path is None:
+            self._cached_trajectories = {}
+        else:
+            with trajectory_path.open("rb") as file:
+                self._cached_trajectories = pickle.load(file)
+        self._cached_writer_id = writer_id
+        self._cached_style_inputs = {}
+
+    def _style_inputs(self, writer_id, character):
+        leading = self.style_orders[writer_id][: self.num_sample]
+        cache_key = character if character in leading else None
+        cached = self._cached_style_inputs.get(cache_key)
+        if cached is not None:
+            return cached
+        style_characters = [
+            candidate
+            for candidate in self.style_orders[writer_id]
+            if candidate != character
+        ][: self.num_sample]
+        style_images = np.stack(
+            [self._cached_images[item] for item in style_characters]
+        ).astype(np.float32)
+        result = (
+            torch.from_numpy(style_images[:, None] / 255.0),
+            style_characters,
+        )
+        self._cached_style_inputs[cache_key] = result
+        return result
+
+    def __getitem__(self, index):
+        characters_per_writer = len(self.all_character)
+        writer_id = self.writer_ids[index // characters_per_writer]
+        character_id = index % characters_per_writer
+        character = self.all_character[character_id]
+        self._load_writer(writer_id)
+
+        style_images, style_characters = self._style_inputs(
+            writer_id, character
+        )
+
+        trajectory = self._cached_trajectories.get(character)
+        if trajectory is not None:
+            trajectory = trajectory.copy()
+            trajectory[1:, :2] -= trajectory[:-1, :2]
+            trajectory = torch.from_numpy(trajectory[1:]).float()
+
+        return {
+            "traj": trajectory,
+            "char_id": torch.tensor(character_id, dtype=torch.long),
+            "writer_id": torch.tensor(writer_id, dtype=torch.long),
+            "style_imgs": style_images,
+            "style_char": style_characters,
+            "char": character,
+        }
+
+    @staticmethod
+    def collate_fn(batch):
+        return {
+            "traj": [item["traj"] for item in batch],
+            "char_id": torch.stack([item["char_id"] for item in batch]),
+            "writer_id": torch.stack(
+                [item["writer_id"] for item in batch]
+            ),
+            "style_imgs": torch.stack(
+                [item["style_imgs"] for item in batch]
+            ),
+            "char": [item["char"] for item in batch],
+            "style_char": [item["style_char"] for item in batch],
+        }
+
+
 class EnglishDataset(Dataset):
     def __init__(self, data_dir='/data/wjp/BRUSH', training=True, num_sample=10):
         self.training = training

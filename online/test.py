@@ -7,17 +7,26 @@ from itertools import islice
 import torch
 import torch.distributed as dist
 from tqdm import tqdm
+from torch.utils.data import DataLoader
 
+from data_loader.loader import EvaluationGridDataset
 from parse_config import assert_and_infer_cfg, cfg, cfg_from_file
 from train import build_model, make_loader
 from utils.logger import create_logger, set_log
-from utils.util import coords_render, dxdynp_to_list, to_device, writeCache
+from utils.util import (
+    coords_render,
+    dxdynp_to_list,
+    fix_seed,
+    to_device,
+    writeCache,
+)
 
 
 @torch.no_grad()
 def main(options):
     cfg_from_file(options.cfg_file)
     assert_and_infer_cfg()
+    fix_seed(cfg.train.seed)
 
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
@@ -32,7 +41,26 @@ def main(options):
 
     logs = set_log(cfg.test.out_dir)
     logger = create_logger(logs["log"])
-    loader, _ = make_loader(False, cfg.test.batch_size)
+    grid_mode = options.sample_size == "grid"
+    if grid_mode:
+        dataset = EvaluationGridDataset()
+        loader = DataLoader(
+            dataset,
+            batch_size=cfg.test.batch_size,
+            shuffle=False,
+            drop_last=False,
+            collate_fn=dataset.collate_fn,
+            num_workers=0,
+            pin_memory=True,
+        )
+        logger.info(
+            "Metric grid: writers=%d, characters=%d, images=%d",
+            len(dataset.writer_ids),
+            len(dataset.all_character),
+            len(dataset),
+        )
+    else:
+        loader, _ = make_loader(False, cfg.test.batch_size)
 
     model = build_model().to(device)
     checkpoint = torch.load(
@@ -41,7 +69,7 @@ def main(options):
     model.load_state_dict(checkpoint["model"], strict=True)
     model.eval()
 
-    if options.sample_size == "all":
+    if grid_mode or options.sample_size == "all":
         batch_count = len(loader)
     else:
         requested = int(options.sample_size) * 60
@@ -75,10 +103,18 @@ def main(options):
             )
 
         predictions = predictions.float().cpu().numpy()
-        trajectories = data["traj"].float().cpu().numpy()
+        if grid_mode:
+            trajectories = [
+                None if trajectory is None else trajectory.float().cpu().numpy()
+                for trajectory in data["traj"]
+            ]
+        else:
+            trajectories = data["traj"].float().cpu().numpy()
         if write_online:
             cache = {}
             for index, prediction in enumerate(predictions):
+                if trajectories[index] is None:
+                    continue
                 prediction, _ = dxdynp_to_list(prediction)
                 target, _ = dxdynp_to_list(trajectories[index])
                 record = {
@@ -108,7 +144,12 @@ def main(options):
 
     if output_env is not None:
         output_env.close()
-    logger.info("Saved samples to %s", logs["sample"])
+    logger.info(
+        "Saved generated images=%d and paired trajectories=%d to %s",
+        len(loader.dataset) if write_images else 0,
+        sample_count,
+        os.path.dirname(logs["sample"]),
+    )
     dist.barrier()
     dist.destroy_process_group()
 
@@ -123,5 +164,13 @@ if __name__ == "__main__":
         default="all",
         help="Generated outputs to save (default: both)",
     )
-    parser.add_argument("--sample-size", default="50")
+    parser.add_argument(
+        "--sample-size",
+        default="50",
+        help=(
+            "Characters per 60 writers for a quick random sample, 'all' for "
+            "all existing test pairs, or 'grid' for the deterministic "
+            "60x3755 metric grid"
+        ),
+    )
     main(parser.parse_args())

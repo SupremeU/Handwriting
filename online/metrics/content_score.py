@@ -12,6 +12,10 @@ from torch.utils.data import DataLoader, Dataset, IterableDataset, Subset
 from torchvision import transforms
 from tqdm import tqdm
 
+from metrics.generated_grid import (
+    GeneratedImageGrid,
+    gb2312_level1_characters,
+)
 from models.image_classifier import Content_Cls
 
 
@@ -97,16 +101,6 @@ def evaluate_content_score(model, data_loader, device=None):
     return metric.compute()
 
 
-def gb2312_level1_characters():
-    characters = []
-    for high in range(0xB0, 0xD8):
-        for low in range(0xA1, 0xFF):
-            if high == 0xD7 and low > 0xF9:
-                break
-            characters.append(bytes([high, low]).decode("gb2312"))
-    return characters
-
-
 def load_characters(path=None):
     canonical = gb2312_level1_characters()
     if path is None:
@@ -126,25 +120,23 @@ def load_characters(path=None):
 
 
 class GeneratedContentImageDataset(Dataset):
-    def __init__(self, image_dir, character_file=None):
+    def __init__(
+        self,
+        image_dir,
+        character_file=None,
+        *,
+        require_complete=True,
+    ):
         self.characters = load_characters(character_file)
-        self.char_to_id = {
-            character: index
-            for index, character in enumerate(self.characters)
-        }
-        self.samples = []
-        for path in sorted(Path(image_dir).glob("*.png")):
-            parts = path.stem.split("_", 1)
-            if len(parts) != 2:
-                continue
-            character = parts[1]
-            if character not in self.char_to_id:
-                continue
-            self.samples.append((path, self.char_to_id[character]))
-        if not self.samples:
-            raise FileNotFoundError(
-                f"No labeled generated images found under {image_dir}"
-            )
+        self.grid = GeneratedImageGrid(
+            image_dir,
+            characters=self.characters,
+            require_complete=require_complete,
+        )
+        self.samples = [
+            (path, character_id)
+            for path, _, character_id in self.grid.samples
+        ]
         self.num_classes = len(self.characters)
 
     def __len__(self):

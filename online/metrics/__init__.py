@@ -8,7 +8,9 @@ from .content_score import (
     train_content_classifier,
 )
 from .dtw import DTWResult, DTWSummary, dtw_distance, evaluate_dtw
+from .generated_grid import GeneratedImageGrid
 from .style_score import (
+    GeneratedStyleImageDataset,
     StyleImageDataset,
     StyleScore,
     build_style_classifier,
@@ -20,9 +22,11 @@ from .style_score import (
 __all__ = (
     "DTWResult",
     "DTWSummary",
+    "GeneratedImageGrid",
     "StyleScore",
     "ContentScore",
     "StyleImageDataset",
+    "GeneratedStyleImageDataset",
     "ContentImageDataset",
     "ContentTrainBatches",
     "GeneratedContentImageDataset",

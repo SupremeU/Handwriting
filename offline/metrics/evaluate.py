@@ -82,7 +82,6 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=offline_dir / "model_zoo" / "content_score.pth",
     )
-    parser.add_argument("--style-images", type=int, default=5)
     parser.add_argument("--output-json", type=Path, default=None)
     return parser.parse_args()
 
@@ -443,6 +442,15 @@ def main() -> int:
     if "all" in metrics:
         metrics = ["style", "content"]
     metrics = list(dict.fromkeys(metrics))
+    if args.max_images is not None and any(
+        name in {"style", "content"} for name in metrics
+    ):
+        print(
+            "ERROR: Style and Content require the complete 60x3755 grid; "
+            "--max-images cannot be used with them",
+            file=sys.stderr,
+        )
+        return 2
     real_metrics = {"fid", "swd", "ssim", "rmse", "lpips", "geom"}
     needs_real = any(name in real_metrics for name in metrics)
 
@@ -499,7 +507,6 @@ def main() -> int:
             "swd_batch_size": args.swd_batch_size,
             "inception_score_splits": args.is_splits,
             "lpips_network": args.lpips_net,
-            "style_images": args.style_images,
         },
         "metrics": {},
     }
@@ -529,7 +536,8 @@ def main() -> int:
                     fake_files,
                     model,
                     device,
-                    style_images=args.style_images,
+                    batch_size=args.batch_size,
+                    num_workers=args.num_workers,
                 )
             elif name == "content":
                 model = build_content_classifier(

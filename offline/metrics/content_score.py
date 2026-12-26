@@ -8,7 +8,6 @@ from array import array
 from collections import defaultdict
 from pathlib import Path
 
-import lmdb
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -16,6 +15,17 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import transforms
 from tqdm import tqdm
+
+try:
+    from .generated_grid import (
+        GeneratedImageGrid,
+        gb2312_level1_characters,
+    )
+except ImportError:
+    from generated_grid import (
+        GeneratedImageGrid,
+        gb2312_level1_characters,
+    )
 
 
 OFFLINE_DIR = Path(__file__).resolve().parents[1]
@@ -113,16 +123,6 @@ def evaluate_content_score(model, data_loader, device=None):
     return metric.compute()
 
 
-def gb2312_level1_characters():
-    characters = []
-    for high in range(0xB0, 0xD8):
-        for low in range(0xA1, 0xFF):
-            if high == 0xD7 and low > 0xF9:
-                break
-            characters.append(bytes([high, low]).decode("gb2312"))
-    return characters
-
-
 class LmdbContentDataset(Dataset):
     def __init__(self, data_dir, *, max_writers=None):
         self.data_dir = Path(data_dir)
@@ -162,6 +162,8 @@ class LmdbContentDataset(Dataset):
     def _get_env(self):
         pid = os.getpid()
         if self.env is None or self.env_pid != pid:
+            import lmdb
+
             self.env = lmdb.open(
                 str(self.data_dir),
                 readonly=True,
@@ -331,25 +333,16 @@ def train_content_classifier(
 
 
 class FilePathContentDataset(Dataset):
-    def __init__(self, files, characters):
-        self.char_to_id = {
-            character: index
-            for index, character in enumerate(characters)
-        }
-        self.samples = []
-        for path in files:
-            stem = Path(path).stem
-            if "-" not in stem:
-                continue
-            character = stem.split("-", 1)[1]
-            character_id = self.char_to_id.get(character)
-            if character_id is None:
-                continue
-            self.samples.append((Path(path), character_id))
-        if not self.samples:
-            raise ValueError(
-                "No character-labeled generated images found"
-            )
+    def __init__(self, files, characters, *, require_complete=True):
+        self.grid = GeneratedImageGrid(
+            files,
+            characters=characters,
+            require_complete=require_complete,
+        )
+        self.samples = [
+            (path, character_id)
+            for path, _, character_id in self.grid.samples
+        ]
 
     def __len__(self):
         return len(self.samples)
@@ -370,7 +363,9 @@ def compute_content_score(
     num_workers=4,
 ):
     dataset = FilePathContentDataset(
-        files, gb2312_level1_characters()
+        files,
+        gb2312_level1_characters(),
+        require_complete=True,
     )
     loader = DataLoader(
         dataset,
@@ -384,6 +379,8 @@ def compute_content_score(
         "accuracy": accuracy,
         "correct": round(accuracy * len(dataset)),
         "images": len(dataset),
+        "writers": len(dataset.grid.writer_ids),
+        "characters": len(dataset.grid.characters),
         "classes": 3755,
     }
 

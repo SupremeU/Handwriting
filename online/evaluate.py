@@ -7,7 +7,6 @@ import torch
 
 from data_loader.loader import (
     Online_Dataset,
-    test_offline_Style_Dataset,
 )
 from metrics.content_score import (
     GeneratedContentImageDataset,
@@ -15,6 +14,7 @@ from metrics.content_score import (
     evaluate_content_score,
 )
 from metrics.style_score import (
+    GeneratedStyleImageDataset,
     build_style_classifier,
     evaluate_style_score,
 )
@@ -143,14 +143,20 @@ def evaluate_dtw(data_path, opt, device):
 
 
 def evaluate_style(data_path, opt, device, checkpoint):
-    test_dataset = test_offline_Style_Dataset(
-        data_path, False, num_img=opt.style_images
+    test_dataset = GeneratedStyleImageDataset(
+        data_path / "sample",
+        require_complete=True,
     )
-    print("Style_score: images =", len(test_dataset), flush=True)
+    print(
+        "Style_score: complete grid = "
+        f"{len(test_dataset.grid.writer_ids)}x"
+        f"{len(test_dataset.grid.characters)} = {len(test_dataset)}",
+        flush=True,
+    )
     test_loader = torch.utils.data.DataLoader(
         test_dataset,
         batch_size=opt.batchsize,
-        shuffle=True,
+        shuffle=False,
         drop_last=False,
         pin_memory=True,
         num_workers=8,
@@ -167,8 +173,14 @@ def evaluate_content(data_path, opt, device, checkpoint):
     test_dataset = GeneratedContentImageDataset(
         data_path / "sample",
         opt.character_file,
+        require_complete=True,
     )
-    print("Content_score: images =", len(test_dataset), flush=True)
+    print(
+        "Content_score: complete grid = "
+        f"{len(test_dataset.grid.writer_ids)}x"
+        f"{len(test_dataset.grid.characters)} = {len(test_dataset)}",
+        flush=True,
+    )
     test_loader = torch.utils.data.DataLoader(
         test_dataset,
         batch_size=opt.batchsize,
@@ -266,12 +278,6 @@ if __name__ == "__main__":
         help="Metric to evaluate, or all to compute all three",
     )
     parser.add_argument("--batchsize", type=int, default=16)
-    parser.add_argument(
-        "--style_images",
-        type=int,
-        default=5,
-        help="Images averaged per writer for Style_score",
-    )
     parser.add_argument(
         "--style_model",
         type=Path,

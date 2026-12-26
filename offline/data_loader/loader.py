@@ -4,7 +4,6 @@ import json
 import pickle
 from pathlib import Path
 
-import lmdb
 import numpy as np
 import torch
 from PIL import Image
@@ -44,6 +43,8 @@ class ScriptDataset(Dataset):
         self.env = None
         self.samples = []
 
+        import lmdb
+
         with lmdb.open(str(self.img_path), readonly=True, lock=False) as tmp_env:
             with tmp_env.begin() as txn:
                 cursor = txn.cursor()
@@ -53,6 +54,8 @@ class ScriptDataset(Dataset):
         random.shuffle(self.samples)
     def __getitem__(self, index):
         if self.env is None:
+            import lmdb
+
             self.env = lmdb.open(
                 str(self.img_path),
                 readonly=True,
@@ -134,4 +137,160 @@ class ScriptDataset(Dataset):
             'style_chars': style_chars,
             'writers': writers,
             'nonorm_target_images': nonorm_target_image
+        }
+
+
+def _gb2312_level1_characters():
+    characters = []
+    for high in range(0xB0, 0xD8):
+        for low in range(0xA1, 0xFF):
+            if high == 0xD7 and low > 0xF9:
+                break
+            characters.append(bytes([high, low]).decode("gb2312"))
+    return characters
+
+
+class EvaluationGridDataset(Dataset):
+    """Deterministic 60-writer by 3755-character metric generation grid."""
+
+    def __init__(self):
+        self.num_sample = cfg.data_loader.num_samples
+        self.root = Path(cfg.data_loader.data_dir)
+        self.img_path = self.root / "test"
+        self.all_character = _gb2312_level1_characters()
+        self.character_to_id = {
+            character: index
+            for index, character in enumerate(self.all_character)
+        }
+        with (self.img_path / "writer_test.pkl").open("rb") as file:
+            writer_index = pickle.load(file)
+        expected_writers = set(range(60))
+        actual_writers = {int(writer) for writer in writer_index}
+        if actual_writers != expected_writers:
+            raise ValueError(
+                "Metric grid requires test writers 0..59: "
+                f"missing={sorted(expected_writers - actual_writers)}, "
+                f"unexpected={sorted(actual_writers - expected_writers)}"
+            )
+        self.writer_ids = tuple(range(60))
+        self.writer_index = {
+            writer_id: set(writer_index[str(writer_id)])
+            for writer_id in self.writer_ids
+        }
+
+        self.style_orders = {}
+        for writer_id in self.writer_ids:
+            available = sorted(
+                self.writer_index[writer_id].intersection(
+                    self.character_to_id
+                )
+            )
+            if len(available) <= self.num_sample:
+                raise ValueError(
+                    f"Writer {writer_id} has only {len(available)} style "
+                    f"images; need more than {self.num_sample}"
+                )
+            rng = random.Random(cfg.train.seed + writer_id * 100003)
+            rng.shuffle(available)
+            self.style_orders[writer_id] = available
+
+        self.transforms = transforms.Compose([
+            transforms.ToTensor(),
+            transforms.Normalize(
+                (0.5, 0.5, 0.5), (0.5, 0.5, 0.5)
+            ),
+        ])
+        self.nonorm_transform = transforms.ToTensor()
+        self.env = None
+        self._cached_writer_id = None
+        self._cached_style_inputs = {}
+
+    def __len__(self):
+        return len(self.writer_ids) * len(self.all_character)
+
+    def _get_env(self):
+        if self.env is None:
+            import lmdb
+
+            self.env = lmdb.open(
+                str(self.img_path),
+                readonly=True,
+                lock=False,
+                readahead=False,
+                meminit=False,
+            )
+        return self.env
+
+    def _read_image(self, writer_id, character):
+        key = f"{writer_id}_{character}".encode("utf-8")
+        with self._get_env().begin() as transaction:
+            value = transaction.get(key)
+        if value is None:
+            return None
+        with Image.open(io.BytesIO(value)) as image:
+            return image.convert("RGB")
+
+    def _style_inputs(self, writer_id, character):
+        if writer_id != self._cached_writer_id:
+            self._cached_writer_id = writer_id
+            self._cached_style_inputs = {}
+        leading = self.style_orders[writer_id][: self.num_sample]
+        cache_key = character if character in leading else None
+        cached = self._cached_style_inputs.get(cache_key)
+        if cached is not None:
+            return cached
+        style_characters = [
+            candidate
+            for candidate in self.style_orders[writer_id]
+            if candidate != character
+        ][: self.num_sample]
+        style_images = []
+        for style_character in style_characters:
+            image = self._read_image(writer_id, style_character)
+            gray = np.asarray(image.convert("L"), dtype=np.float32) / 255.0
+            style_images.append(torch.from_numpy(gray).unsqueeze(0))
+        result = torch.stack(style_images), style_characters
+        self._cached_style_inputs[cache_key] = result
+        return result
+
+    def __getitem__(self, index):
+        characters_per_writer = len(self.all_character)
+        writer_id = self.writer_ids[index // characters_per_writer]
+        character_id = index % characters_per_writer
+        character = self.all_character[character_id]
+
+        style_images, style_characters = self._style_inputs(
+            writer_id, character
+        )
+
+        target_image = self._read_image(writer_id, character)
+        if target_image is None:
+            normalized_target = None
+            nonorm_target = None
+        else:
+            normalized_target = self.transforms(target_image)
+            nonorm_target = self.nonorm_transform(target_image)
+
+        return {
+            "target_img": normalized_target,
+            "nonorm_target_image": nonorm_target,
+            "target_char": character,
+            "style_imgs": style_images,
+            "style_chars": style_characters,
+            "writer": torch.tensor(writer_id, dtype=torch.long),
+        }
+
+    @staticmethod
+    def collate_fn(batch):
+        return {
+            "target_imgs": [item["target_img"] for item in batch],
+            "nonorm_target_images": [
+                item["nonorm_target_image"] for item in batch
+            ],
+            "style_imgs": torch.stack(
+                [item["style_imgs"] for item in batch]
+            ),
+            "target_chars": [item["target_char"] for item in batch],
+            "style_chars": [item["style_chars"] for item in batch],
+            "writers": torch.stack([item["writer"] for item in batch]),
         }

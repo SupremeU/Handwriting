@@ -18,6 +18,9 @@ offline/vae_output/
 
 # Local datasets and third-party references
 math/formula_dataset/
+math/metrics/benchmarks/
+math/metrics/weights/
 offline/offline_data/
 online/online_data/
 Datasets.tar.gz
+.DS_Store

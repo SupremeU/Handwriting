@@ -7,13 +7,17 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-import lmdb
 import torch
 import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import transforms
 from tqdm import tqdm
+
+try:
+    from .generated_grid import GeneratedImageGrid
+except ImportError:
+    from generated_grid import GeneratedImageGrid
 
 
 OFFLINE_DIR = Path(__file__).resolve().parents[1]
@@ -155,6 +159,8 @@ class LmdbStyleDataset(Dataset):
     def _get_env(self):
         pid = os.getpid()
         if self.env is None or self.env_pid != pid:
+            import lmdb
+
             self.env = lmdb.open(
                 str(self.data_dir),
                 readonly=True,
@@ -320,61 +326,51 @@ def train_style_classifier(
     return best_accuracy
 
 
+class FilePathStyleDataset(Dataset):
+    def __init__(self, files, *, require_complete=True):
+        self.grid = GeneratedImageGrid(
+            files, require_complete=require_complete
+        )
+        self.samples = [
+            (path, writer_id)
+            for path, writer_id, _ in self.grid.samples
+        ]
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        path, label = self.samples[index]
+        with Image.open(path) as image:
+            image = IMAGE_TRANSFORM(image.convert("RGB"))
+        return image, label
+
+
 @torch.no_grad()
 def compute_style_score(
     files,
     model,
     device,
     *,
-    style_images=5,
+    batch_size=32,
+    num_workers=4,
 ):
-    groups = defaultdict(list)
-    for path in files:
-        stem = Path(path).stem
-        if "-" not in stem:
-            continue
-        writer_text = stem.split("-", 1)[0]
-        if writer_text.isdigit():
-            groups[int(writer_text)].append(Path(path))
-    if not groups:
-        raise ValueError("No writer-labeled generated images found")
-
-    was_training = model.training
-    model.eval()
-    correct = 0
-    total = 0
-    used_images = 0
-    try:
-        for writer, paths in sorted(groups.items()):
-            paths = sorted(paths)
-            if len(paths) > style_images:
-                if style_images == 1:
-                    paths = paths[:1]
-                else:
-                    indices = [
-                        round(i * (len(paths) - 1) / (style_images - 1))
-                        for i in range(style_images)
-                    ]
-                    paths = [paths[index] for index in indices]
-            images = []
-            for path in paths:
-                with Image.open(path) as image:
-                    images.append(
-                        IMAGE_TRANSFORM(image.convert("RGB"))
-                    )
-            images = torch.stack(images).to(device)
-            logits = model(images).mean(dim=0)
-            correct += int(logits.argmax().item() == writer)
-            total += 1
-            used_images += len(images)
-    finally:
-        model.train(was_training)
+    dataset = FilePathStyleDataset(files, require_complete=True)
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=torch.device(device).type == "cuda",
+    )
+    accuracy = evaluate_style_score(model, loader, device)
     return {
-        "accuracy": correct / total if total else 0.0,
-        "correct": correct,
-        "writers": total,
-        "images": used_images,
-        "images_per_writer": style_images,
+        "accuracy": accuracy,
+        "correct": round(accuracy * len(dataset)),
+        "images": len(dataset),
+        "writers": len(dataset.grid.writer_ids),
+        "characters": len(dataset.grid.characters),
+        "classes": 60,
     }
 
 

@@ -7,14 +7,24 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from PIL import Image
 from torch.utils.data import DataLoader, Dataset, Subset
+from torchvision import transforms
 from tqdm import tqdm
 
+from metrics.generated_grid import GeneratedImageGrid
 from models.image_classifier import Content_Cls
 
 
 IMAGE_SIZE = 64
 ONLINE_DIR = Path(__file__).resolve().parents[1]
+IMAGE_TRANSFORM = transforms.Compose(
+    [
+        transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+        transforms.ToTensor(),
+        transforms.Normalize((0.5,), (0.5,)),
+    ]
+)
 
 
 def _normalize(images):
@@ -71,7 +81,7 @@ def build_style_classifier(
 
 
 class StyleScore:
-    """Writer-classification accuracy for groups of handwriting images."""
+    """Writer-classification accuracy for handwriting images or groups."""
 
     def __init__(self):
         self.reset()
@@ -90,6 +100,29 @@ class StyleScore:
 
     def compute(self):
         return self.correct / self.total if self.total else 0.0
+
+
+class GeneratedStyleImageDataset(Dataset):
+    """All images in the deterministic 60-writer by 3755-character grid."""
+
+    def __init__(self, image_dir, *, require_complete=True):
+        self.grid = GeneratedImageGrid(
+            image_dir, require_complete=require_complete
+        )
+        self.samples = [
+            (path, writer_id)
+            for path, writer_id, _ in self.grid.samples
+        ]
+        self.num_classes = len(self.grid.writer_ids)
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        path, label = self.samples[index]
+        with Image.open(path) as image:
+            image = IMAGE_TRANSFORM(image.convert("L"))
+        return image, label
 
 
 @torch.no_grad()
