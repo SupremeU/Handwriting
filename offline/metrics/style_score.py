@@ -31,6 +31,7 @@ IMAGE_SIZE = 64
 BACKBONE_NAME = "resnet50"
 TRAIN_GROUP_SIZE = 10
 STYLE_GROUP_SIZE = 5
+STYLE_IMAGES_PER_WRITER = 50
 TRIPLET_MARGIN = 1.0
 IMAGE_TRANSFORM = transforms.Compose(
     [
@@ -541,8 +542,9 @@ class FilePathStyleDataset(Dataset):
         self,
         files,
         *,
-        require_complete=True,
+        require_complete=False,
         group_size=STYLE_GROUP_SIZE,
+        images_per_writer=STYLE_IMAGES_PER_WRITER,
     ):
         self.grid = GeneratedImageGrid(
             files, require_complete=require_complete
@@ -552,18 +554,39 @@ class FilePathStyleDataset(Dataset):
             grouped[writer_id].append(path)
 
         self.group_size = int(group_size)
+        self.images_per_writer = int(images_per_writer)
+        if self.images_per_writer % self.group_size:
+            raise ValueError(
+                "images_per_writer must be divisible by group_size"
+            )
         self.samples = []
         for writer_id in range(len(self.grid.writer_ids)):
             paths = grouped[writer_id]
-            if len(paths) % self.group_size:
+            if len(paths) < self.images_per_writer:
                 raise ValueError(
-                    f"Writer {writer_id} has {len(paths)} images; "
-                    f"expected groups of {self.group_size}"
+                    f"Writer {writer_id} has {len(paths)} generated images; "
+                    f"Style_score needs at least {self.images_per_writer}"
                 )
-            for start in range(0, len(paths), self.group_size):
+            selected = self._evenly_spaced(
+                paths, self.images_per_writer
+            )
+            for start in range(0, len(selected), self.group_size):
                 self.samples.append(
-                    (paths[start : start + self.group_size], writer_id)
+                    (
+                        selected[start : start + self.group_size],
+                        writer_id,
+                    )
                 )
+
+    @staticmethod
+    def _evenly_spaced(items, count):
+        if count == 1:
+            return [items[0]]
+        indices = [
+            round(index * (len(items) - 1) / (count - 1))
+            for index in range(count)
+        ]
+        return [items[index] for index in indices]
 
     def __len__(self):
         return len(self.samples)
@@ -586,7 +609,7 @@ def compute_style_score(
     batch_size=32,
     num_workers=4,
 ):
-    dataset = FilePathStyleDataset(files, require_complete=True)
+    dataset = FilePathStyleDataset(files, require_complete=False)
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
@@ -601,6 +624,7 @@ def compute_style_score(
         "groups": len(dataset),
         "images": len(dataset) * dataset.group_size,
         "images_per_group": dataset.group_size,
+        "images_per_writer": dataset.images_per_writer,
         "writers": len(dataset.grid.writer_ids),
         "characters": len(dataset.grid.characters),
         "classes": 60,

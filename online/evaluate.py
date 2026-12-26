@@ -145,12 +145,13 @@ def evaluate_dtw(data_path, opt, device):
 def evaluate_style(data_path, opt, device, checkpoint):
     test_dataset = GeneratedStyleImageDataset(
         data_path / "sample",
-        require_complete=True,
+        require_complete=False,
     )
     print(
         "Style_score: groups = "
         f"{len(test_dataset)}, images = "
         f"{len(test_dataset) * test_dataset.group_size}, "
+        f"images_per_writer = {test_dataset.images_per_writer}, "
         f"images_per_group = {test_dataset.group_size}",
         flush=True,
     )

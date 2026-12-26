@@ -446,8 +446,9 @@ def main() -> int:
         name in {"style", "content"} for name in metrics
     ):
         print(
-            "ERROR: Style and Content require the complete 60x3755 grid; "
-            "--max-images cannot be used with them",
+            "ERROR: Content requires the complete 60x3755 grid and Style "
+            "requires at least 50 images per writer; --max-images cannot "
+            "be used with them",
             file=sys.stderr,
         )
         return 2
