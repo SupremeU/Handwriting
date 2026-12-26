@@ -125,6 +125,13 @@ class Content_Cls(nn.Module):
         if self.cls_head.bias is not None:
             nn.init.zeros_(self.cls_head.bias)
 
-    def forward(self, x):
+    def encode(self, x):
         x = self.feature_ext(x)
-        return self.cls_head(x.mean(dim=0))
+        return x.mean(dim=0)
+
+    def forward_with_features(self, x):
+        features = self.encode(x)
+        return self.cls_head(features), features
+
+    def forward(self, x):
+        return self.cls_head(self.encode(x))
