@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import ConcatDataset, DataLoader, Dataset, Subset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
 from torchvision import transforms
 from tqdm import tqdm
 
@@ -33,6 +33,7 @@ TRAIN_GROUP_SIZE = 10
 STYLE_GROUP_SIZE = 5
 STYLE_IMAGES_PER_WRITER = 50
 TRIPLET_MARGIN = 1.0
+TRIPLET_WEIGHT = 0.1
 IMAGE_TRANSFORM = transforms.Compose(
     [
         transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
@@ -227,8 +228,8 @@ class _GroupedStyleDataset(Dataset):
         self.dataset = dataset
         self.label_offset = int(label_offset)
         self.group_size = int(group_size)
-        if self.group_size < 2 or self.group_size % 2:
-            raise ValueError("group_size must be an even number >= 2")
+        if self.group_size < 2:
+            raise ValueError("group_size must be at least 2")
         self.member_indices = array("I")
         self.labels = array("I")
 
@@ -277,10 +278,11 @@ class _GroupedStyleDataset(Dataset):
 
 
 def _triplet_loss(group_embeddings, labels, criterion):
-    batch_size, group_size, channels = group_embeddings.shape
+    batch_size, group_size, _ = group_embeddings.shape
     half = group_size // 2
-    if batch_size < 2 or half == 0:
+    if batch_size < 2 or half == 0 or group_size % 2:
         return group_embeddings.new_zeros(())
+    group_embeddings = F.normalize(group_embeddings, dim=-1)
     different_writer = labels[:, None] != labels[None, :]
     valid_rows = different_writer.any(dim=1)
     if not valid_rows.any():
@@ -289,13 +291,16 @@ def _triplet_loss(group_embeddings, labels, criterion):
         batch_size, batch_size, device=group_embeddings.device
     ).masked_fill(~different_writer, -1)
     negative_group = scores.argmax(dim=1)
-    anchor = group_embeddings[valid_rows, :half].reshape(-1, channels)
-    positive = group_embeddings[
-        valid_rows, half : 2 * half
-    ].reshape(-1, channels)
-    negative = group_embeddings[
-        negative_group[valid_rows], :half
-    ].reshape(-1, channels)
+    anchor = F.normalize(
+        group_embeddings[valid_rows, :half].mean(dim=1), dim=-1
+    )
+    positive = F.normalize(
+        group_embeddings[valid_rows, half:].mean(dim=1), dim=-1
+    )
+    negative = F.normalize(
+        group_embeddings[negative_group[valid_rows], :half].mean(dim=1),
+        dim=-1,
+    )
     return criterion(anchor, positive, negative)
 
 
@@ -351,7 +356,11 @@ def train_style_classifier(
             target_train_indices, validation_indices = _stratified_split(
                 target_dataset.labels, validation_fraction, seed
             )
-            validation_dataset = Subset(target_dataset, validation_indices)
+            validation_dataset = _GroupedStyleDataset(
+                target_dataset,
+                indices=validation_indices,
+                group_size=STYLE_GROUP_SIZE,
+            )
         else:
             target_train_indices = list(range(len(target_dataset)))
             validation_dataset = None
@@ -375,7 +384,11 @@ def train_style_classifier(
             train_indices, validation_indices = _stratified_split(
                 dataset.labels, validation_fraction, seed
             )
-            validation_dataset = Subset(dataset, validation_indices)
+            validation_dataset = _GroupedStyleDataset(
+                dataset,
+                indices=validation_indices,
+                group_size=STYLE_GROUP_SIZE,
+            )
         else:
             train_indices = None
             validation_dataset = None
@@ -434,6 +447,7 @@ def train_style_classifier(
         total_loss = 0.0
         classification_loss_total = 0.0
         triplet_loss_total = 0.0
+        loss_group_total = 0
         progress = tqdm(
             train_loader,
             total=len(train_loader),
@@ -459,13 +473,28 @@ def train_style_classifier(
             embeddings = embeddings.reshape(
                 labels.numel(), group_count, -1
             )
+            if group_count % STYLE_GROUP_SIZE:
+                raise ValueError(
+                    f"Training group size {group_count} must be divisible "
+                    f"by scoring group size {STYLE_GROUP_SIZE}"
+                )
+            groups_per_pair = group_count // STYLE_GROUP_SIZE
+            grouped_logits = logits.reshape(
+                labels.numel(),
+                groups_per_pair,
+                STYLE_GROUP_SIZE,
+                -1,
+            ).float().mean(dim=2)
+            class_targets = labels[:, None].expand(
+                -1, groups_per_pair
+            ).reshape(-1)
             classification_loss = F.cross_entropy(
-                logits.float().mean(dim=1), labels
+                grouped_logits.flatten(0, 1), class_targets
             )
             triplet_loss = _triplet_loss(
                 embeddings.float(), labels, triplet_criterion
             )
-            loss = classification_loss + triplet_loss
+            loss = classification_loss + TRIPLET_WEIGHT * triplet_loss
             loss.backward()
             optimizer.step()
 
@@ -474,10 +503,12 @@ def train_style_classifier(
                 classification_loss.item() * labels.numel()
             )
             triplet_loss_total += triplet_loss.item() * labels.numel()
+            loss_group_total += labels.numel()
             correct += (
-                logits.float().mean(dim=1).argmax(dim=1) == labels
+                grouped_logits.flatten(0, 1).argmax(dim=1)
+                == class_targets
             ).sum().item()
-            total += labels.numel()
+            total += class_targets.numel()
             progress.set_postfix(
                 loss=f"{loss.item():.4f}",
                 cls=f"{classification_loss.item():.4f}",
@@ -497,11 +528,11 @@ def train_style_classifier(
 
         print(
             f"epoch={epoch + 1} "
-            f"loss={total_loss / max(total, 1):.4f} "
+            f"loss={total_loss / max(loss_group_total, 1):.4f} "
             f"cls_loss="
-            f"{classification_loss_total / max(total, 1):.4f} "
+            f"{classification_loss_total / max(loss_group_total, 1):.4f} "
             f"triplet_loss="
-            f"{triplet_loss_total / max(total, 1):.4f} "
+            f"{triplet_loss_total / max(loss_group_total, 1):.4f} "
             f"train_acc={correct / max(total, 1):.4f} "
             f"val_acc={validation_accuracy}",
             flush=True,
@@ -516,6 +547,9 @@ def train_style_classifier(
                 if target_class_ids is not None
                 else None
             ),
+            "style_group_size": STYLE_GROUP_SIZE,
+            "train_group_size": TRAIN_GROUP_SIZE,
+            "triplet_weight": TRIPLET_WEIGHT,
             "image_size": IMAGE_SIZE,
             "epoch": epoch + 1,
             "val_accuracy": validation_accuracy,
