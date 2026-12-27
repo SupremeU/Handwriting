@@ -262,7 +262,7 @@ def train_content_classifier(
     data_dir,
     output_path,
     *,
-    epochs=20,
+    epochs=100,
     batch_size=128,
     learning_rate=3e-4,
     workers=8,
@@ -492,7 +492,7 @@ if __name__ == "__main__":
         type=Path,
         default=OFFLINE_DIR / "model_zoo" / "content_score.pth",
     )
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--workers", type=int, default=8)

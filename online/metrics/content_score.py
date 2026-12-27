@@ -425,7 +425,7 @@ def train_content_classifier(
     output_path,
     *,
     validation_dir=None,
-    epochs=20,
+    epochs=100,
     batch_size=128,
     learning_rate=3e-4,
     workers=8,
@@ -627,8 +627,12 @@ if __name__ == "__main__":
         default=ONLINE_DIR / "online_data" / "test_img",
         help="Held-out validation images; defaults to the test split",
     )
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=ONLINE_DIR / "model_zoo" / "content_score.pth",
+    )
+    parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--workers", type=int, default=8)

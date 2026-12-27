@@ -365,7 +365,7 @@ def train_style_classifier(
     data_dir,
     output_path,
     *,
-    epochs=30,
+    epochs=100,
     batch_size=16,
     learning_rate=3e-4,
     workers=8,
@@ -703,7 +703,7 @@ if __name__ == "__main__":
     train_style_classifier(
         OFFLINE_DIR / "offline_data",
         OFFLINE_DIR / "model_zoo" / "style_score.pth",
-        epochs=30,
+        epochs=100,
         batch_size=16,
         learning_rate=3e-4,
         workers=8,
