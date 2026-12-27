@@ -17,10 +17,11 @@ from metrics.generated_grid import (
     gb2312_level1_characters,
 )
 from models.image_classifier import Content_Cls
+from common.litv2 import litv2_optimizer_groups
 
 
 IMAGE_SIZE = 64
-BACKBONE_NAME = "resnet50"
+BACKBONE_NAME = "litv2_s"
 ONLINE_DIR = Path(__file__).resolve().parents[1]
 IMAGE_TRANSFORM = transforms.Compose(
     [
@@ -34,7 +35,9 @@ IMAGE_TRANSFORM = transforms.Compose(
 def _resolve_checkpoint_path(path):
     path = Path(path)
     candidates = []
-    pattern = f"{path.stem}_train*_val*{path.suffix}"
+    pattern = (
+        f"{path.stem}_{BACKBONE_NAME}_train*_val*{path.suffix}"
+    )
     for candidate in path.parent.glob(pattern):
         try:
             val_accuracy = float(candidate.stem.rsplit("_val", 1)[1])
@@ -49,7 +52,7 @@ def _resolve_checkpoint_path(path):
 def _load_checkpoint(model, path):
     state = torch.load(path, map_location="cpu")
     if isinstance(state, dict) and "state_dict" in state:
-        expected_backbone = state.get("backbone", "resnet18")
+        expected_backbone = state.get("backbone", BACKBONE_NAME)
         if expected_backbone != model.backbone_name:
             raise ValueError(
                 f"Checkpoint expects {expected_backbone}, "
@@ -210,7 +213,8 @@ def _interleave_loaders(loaders, seed):
 
 def _scored_checkpoint_path(output_path, train_accuracy, val_accuracy):
     return output_path.with_name(
-        f"{output_path.stem}_train{train_accuracy:.4f}"
+        f"{output_path.stem}_{BACKBONE_NAME}"
+        f"_train{train_accuracy:.4f}"
         f"_val{val_accuracy:.4f}{output_path.suffix}"
     )
 
@@ -433,7 +437,7 @@ def train_content_classifier(
     seed=1001,
     device=None,
     max_writers=None,
-    pretrained_backbone=True,
+    pretrained_backbone=False,
 ):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -497,7 +501,7 @@ def train_content_classifier(
         pretrained_backbone=pretrained_backbone,
     ).to(device)
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=learning_rate, weight_decay=1e-4
+        litv2_optimizer_groups(model, learning_rate), lr=learning_rate
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1)
@@ -647,8 +651,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--pretrained-backbone",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Use ImageNet-pretrained ResNet50 layers for the classifier",
+        default=False,
+        help="Initialize LITv2-S from the official ImageNet checkpoint",
     )
     parser.add_argument("--device", default=None)
     args = parser.parse_args()

@@ -25,10 +25,11 @@ if str(OFFLINE_DIR) not in sys.path:
     sys.path.insert(0, str(OFFLINE_DIR))
 
 from models.image_classifier import Content_Cls
+from common.litv2 import litv2_optimizer_groups
 
 
 IMAGE_SIZE = 64
-BACKBONE_NAME = "resnet50"
+BACKBONE_NAME = "litv2_s"
 TRAIN_GROUP_SIZE = 10
 STYLE_GROUP_SIZE = 5
 STYLE_IMAGES_PER_WRITER = 50
@@ -46,7 +47,9 @@ IMAGE_TRANSFORM = transforms.Compose(
 def _resolve_checkpoint_path(path):
     path = Path(path)
     candidates = []
-    pattern = f"{path.stem}_train*_val*{path.suffix}"
+    pattern = (
+        f"{path.stem}_{BACKBONE_NAME}_train*_val*{path.suffix}"
+    )
     for candidate in path.parent.glob(pattern):
         try:
             val_accuracy = float(candidate.stem.rsplit("_val", 1)[1])
@@ -322,7 +325,8 @@ def _triplet_loss(group_embeddings, labels, criterion):
 
 def _scored_checkpoint_path(output_path, train_accuracy, val_accuracy):
     return output_path.with_name(
-        f"{output_path.stem}_train{train_accuracy:.4f}"
+        f"{output_path.stem}_{BACKBONE_NAME}"
+        f"_train{train_accuracy:.4f}"
         f"_val{val_accuracy:.4f}{output_path.suffix}"
     )
 
@@ -373,7 +377,7 @@ def train_style_classifier(
     seed=1001,
     device=None,
     max_writers=None,
-    pretrained_backbone=True,
+    pretrained_backbone=False,
 ):
     if not 0 <= validation_fraction <= 1:
         raise ValueError("validation_fraction must be between 0 and 1")
@@ -461,7 +465,7 @@ def train_style_classifier(
     ).to(device)
     model.target_class_ids = target_class_ids
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=learning_rate, weight_decay=1e-4
+        litv2_optimizer_groups(model, learning_rate), lr=learning_rate
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1)
@@ -711,5 +715,5 @@ if __name__ == "__main__":
         seed=1001,
         device=None,
         max_writers=None,
-        pretrained_backbone=True,
+        pretrained_backbone=False,
     )
