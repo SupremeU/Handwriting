@@ -17,11 +17,10 @@ from metrics.generated_grid import (
     gb2312_level1_characters,
 )
 from models.image_classifier import Content_Cls
-from common.litv2 import litv2_optimizer_groups
 
 
 IMAGE_SIZE = 64
-BACKBONE_NAME = "litv2_s"
+BACKBONE_NAME = "multiscaleformer_style"
 ONLINE_DIR = Path(__file__).resolve().parents[1]
 IMAGE_TRANSFORM = transforms.Compose(
     [
@@ -501,7 +500,7 @@ def train_content_classifier(
         pretrained_backbone=pretrained_backbone,
     ).to(device)
     optimizer = torch.optim.AdamW(
-        litv2_optimizer_groups(model, learning_rate), lr=learning_rate
+        model.parameters(), lr=learning_rate, weight_decay=1e-4
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1)
@@ -648,12 +647,6 @@ if __name__ == "__main__":
     )
     parser.add_argument("--seed", type=int, default=1001)
     parser.add_argument("--max-writers", type=int, default=None)
-    parser.add_argument(
-        "--pretrained-backbone",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Initialize LITv2-S from the official ImageNet checkpoint",
-    )
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
     train_content_classifier(
@@ -668,5 +661,4 @@ if __name__ == "__main__":
         seed=args.seed,
         device=args.device,
         max_writers=args.max_writers,
-        pretrained_backbone=args.pretrained_backbone,
     )

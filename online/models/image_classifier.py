@@ -1,48 +1,58 @@
-import sys
-from pathlib import Path
-
 from torch import nn
 
-
-PROJECT_DIR = Path(__file__).resolve().parents[2]
-if str(PROJECT_DIR) not in sys.path:
-    sys.path.insert(0, str(PROJECT_DIR))
-
-from common.litv2 import litv2_small
 from .style_encoder import MultiScaleFormer
 
 
+BACKBONE_NAME = "multiscaleformer_style"
+FEATURE_DIM = 512
+
+
+def _build_multiscaleformer(in_channels):
+    return MultiScaleFormer(
+        img_size=64,
+        in_chans=in_channels,
+        num_classes=0,
+        depths=[3, 3, 9, 3],
+        embed_dims=[96, 192, 384, FEATURE_DIM],
+        num_heads=[3, 6, 10, 12],
+        attention_heads=(
+            [1] * 3
+            + [3] * 3
+            + [7] * 5
+            + [9] * 4
+            + [11] * 3
+        ),
+        use_layer_scale=True,
+        layer_scale_init_value=1e-6,
+    )
+
+
 class Content_TR(nn.Module):
-    """LITv2-S feature extractor for 64x64 online handwriting."""
+    """Main-model MultiScaleFormer encoder for online handwriting."""
 
     def __init__(
         self,
-        backbone_name="litv2_s",
+        backbone_name=BACKBONE_NAME,
         pretrained_backbone=False,
         **_,
     ):
         super().__init__()
-        if backbone_name != "litv2_s":
-            raise ValueError(
-                f"Unsupported backbone {backbone_name!r}; "
-                "expected 'litv2_s'"
-            )
-        self.backbone = litv2_small(
-            img_size=64,
-            in_channels=1,
-            pretrained=pretrained_backbone,
-        )
-        self.num_features = self.backbone.num_features
+        if backbone_name != BACKBONE_NAME:
+            raise ValueError(f"Unsupported backbone {backbone_name!r}")
+        if pretrained_backbone:
+            raise ValueError("The score encoder is trained from scratch")
+        self.backbone = _build_multiscaleformer(in_channels=1)
+        self.num_features = FEATURE_DIM
 
     def forward(self, x):
-        return self.backbone.forward_features(x)
+        return self.backbone(x).mean(dim=1)
 
 
 class Content_Cls(nn.Module):
     def __init__(
         self,
         num_classes=3755,
-        backbone_name="litv2_s",
+        backbone_name=BACKBONE_NAME,
         pretrained_backbone=False,
         **kwargs,
     ):
@@ -76,12 +86,12 @@ class Style_Cls(nn.Module):
     def __init__(
         self,
         num_classes=1080,
-        backbone_name="multiscaleformer_style",
+        backbone_name=BACKBONE_NAME,
         pretrained_backbone=False,
         **_,
     ):
         super().__init__()
-        if backbone_name != "multiscaleformer_style":
+        if backbone_name != BACKBONE_NAME:
             raise ValueError(
                 f"Unsupported style backbone {backbone_name!r}"
             )
@@ -90,24 +100,8 @@ class Style_Cls(nn.Module):
                 "The Style Score encoder must be trained independently"
             )
         self.backbone_name = backbone_name
-        self.feature_ext = MultiScaleFormer(
-            img_size=64,
-            in_chans=1,
-            num_classes=0,
-            depths=[3, 3, 9, 3],
-            embed_dims=[96, 192, 384, 512],
-            num_heads=[3, 6, 10, 12],
-            attention_heads=(
-                [1] * 3
-                + [3] * 3
-                + [7] * 5
-                + [9] * 4
-                + [11] * 3
-            ),
-            use_layer_scale=True,
-            layer_scale_init_value=1e-6,
-        )
-        self.cls_head = nn.Linear(512, num_classes)
+        self.feature_ext = _build_multiscaleformer(in_channels=1)
+        self.cls_head = nn.Linear(FEATURE_DIM, num_classes)
         nn.init.xavier_uniform_(self.cls_head.weight)
         nn.init.zeros_(self.cls_head.bias)
 
