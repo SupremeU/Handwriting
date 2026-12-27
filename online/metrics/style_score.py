@@ -13,12 +13,11 @@ from torchvision import transforms
 from tqdm import tqdm
 
 from metrics.generated_grid import GeneratedImageGrid
-from models.image_classifier import Content_Cls
-from common.litv2 import litv2_optimizer_groups
+from models.image_classifier import Style_Cls
 
 
 IMAGE_SIZE = 64
-BACKBONE_NAME = "litv2_s"
+BACKBONE_NAME = "multiscaleformer_style"
 TRAIN_GROUP_SIZE = 10
 STYLE_GROUP_SIZE = 5
 STYLE_IMAGES_PER_WRITER = 50
@@ -109,7 +108,7 @@ def build_style_classifier(
             checkpoint_metadata = state
             if state.get("num_classes") is not None:
                 num_classes = int(state["num_classes"])
-    model = Content_Cls(
+    model = Style_Cls(
         num_classes=num_classes,
         backbone_name=BACKBONE_NAME,
         pretrained_backbone=False,
@@ -522,14 +521,14 @@ def train_style_classifier(
             "validation_fraction must reserve validation samples"
         )
 
-    model = Content_Cls(
+    model = Style_Cls(
         num_classes=num_classes,
         backbone_name=BACKBONE_NAME,
         pretrained_backbone=pretrained_backbone,
     ).to(device)
     model.target_class_ids = target_class_ids
     optimizer = torch.optim.AdamW(
-        litv2_optimizer_groups(model, learning_rate), lr=learning_rate
+        model.parameters(), lr=learning_rate, weight_decay=1e-4
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1)
