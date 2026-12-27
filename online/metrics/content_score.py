@@ -2,7 +2,6 @@ import argparse
 import math
 import pickle
 import random
-from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +29,21 @@ IMAGE_TRANSFORM = transforms.Compose(
         transforms.Normalize((0.5,), (0.5,)),
     ]
 )
+
+
+def _resolve_checkpoint_path(path):
+    path = Path(path)
+    candidates = []
+    pattern = f"{path.stem}_train*_val*{path.suffix}"
+    for candidate in path.parent.glob(pattern):
+        try:
+            val_accuracy = float(candidate.stem.rsplit("_val", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        candidates.append((val_accuracy, candidate))
+    if candidates:
+        return max(candidates, key=lambda item: item[0])[1]
+    return path
 
 
 def _load_checkpoint(model, path):
@@ -66,7 +80,7 @@ def build_content_classifier(
         pretrained_backbone=False,
     ).to(device)
     if pretrained_model:
-        _load_checkpoint(model, pretrained_model)
+        _load_checkpoint(model, _resolve_checkpoint_path(pretrained_model))
     return model.eval()
 
 
@@ -158,22 +172,63 @@ class GeneratedContentImageDataset(Dataset):
         return image, label
 
 
-def _stratified_split(labels, validation_fraction, seed):
-    rng = random.Random(seed)
-    grouped = defaultdict(list)
-    for index, label in enumerate(labels):
-        grouped[label].append(index)
+def _writer_holdout_split(dataset, validation_writers, seed):
+    writer_count = len(dataset.writer_ids)
+    if not 0 <= validation_writers < writer_count:
+        raise ValueError(
+            "validation_writers must be between 0 and "
+            f"{writer_count - 1}"
+        )
 
+    rng = random.Random(seed)
+    validation_writer_indices = set(
+        rng.sample(range(writer_count), validation_writers)
+    )
     train_indices = []
     validation_indices = []
-    for label in sorted(grouped):
-        indices = grouped[label]
-        rng.shuffle(indices)
-        count = max(1, round(len(indices) * validation_fraction))
-        count = min(count, max(len(indices) - 1, 0))
-        validation_indices.extend(indices[:count])
-        train_indices.extend(indices[count:])
-    return train_indices, validation_indices
+    for sample_index, writer_index in enumerate(dataset.sample_writers):
+        if writer_index in validation_writer_indices:
+            validation_indices.append(sample_index)
+        else:
+            train_indices.append(sample_index)
+    validation_writer_ids = [
+        dataset.writer_ids[index]
+        for index in sorted(validation_writer_indices)
+    ]
+    return train_indices, validation_indices, validation_writer_ids
+
+
+def _interleave_loaders(loaders, seed):
+    schedule = []
+    for loader_index, loader in enumerate(loaders):
+        schedule.extend([loader_index] * len(loader))
+    random.Random(seed).shuffle(schedule)
+    iterators = [iter(loader) for loader in loaders]
+    for loader_index in schedule:
+        yield next(iterators[loader_index])
+
+
+def _scored_checkpoint_path(output_path, train_accuracy, val_accuracy):
+    return output_path.with_name(
+        f"{output_path.stem}_train{train_accuracy:.4f}"
+        f"_val{val_accuracy:.4f}{output_path.suffix}"
+    )
+
+
+def _save_best_checkpoint(
+    checkpoint,
+    output_path,
+    train_accuracy,
+    val_accuracy,
+    previous_path=None,
+):
+    checkpoint_path = _scored_checkpoint_path(
+        output_path, train_accuracy, val_accuracy
+    )
+    torch.save(checkpoint, checkpoint_path)
+    if previous_path is not None and previous_path != checkpoint_path:
+        previous_path.unlink(missing_ok=True)
+    return checkpoint_path
 
 
 class ContentImageDataset(Dataset):
@@ -196,7 +251,9 @@ class ContentImageDataset(Dataset):
 
         self.images = []
         self.labels = []
-        for path in paths:
+        self.writer_ids = [path.stem for path in paths]
+        self.sample_writers = []
+        for writer_index, path in enumerate(paths):
             with path.open("rb") as file:
                 images = pickle.load(file)
             for character, array in images.items():
@@ -210,6 +267,7 @@ class ContentImageDataset(Dataset):
                     )
                 self.images.append(array)
                 self.labels.append(label)
+                self.sample_writers.append(writer_index)
         if not self.images:
             raise ValueError("No images from the 3755 target classes found")
         self.num_classes = len(self.characters)
@@ -371,15 +429,12 @@ def train_content_classifier(
     batch_size=128,
     learning_rate=3e-4,
     workers=8,
-    validation_fraction=1.0,
+    validation_writers=5,
     seed=1001,
     device=None,
     max_writers=None,
-    pretrained_backbone=False,
-    save_every=5,
+    pretrained_backbone=True,
 ):
-    if not 0 <= validation_fraction <= 1:
-        raise ValueError("validation_fraction must be between 0 and 1")
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
@@ -388,7 +443,7 @@ def train_content_classifier(
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
 
-    train_dataset = ContentTrainBatches(
+    source_train_dataset = ContentTrainBatches(
         image_dir,
         batch_size=batch_size,
         seed=seed,
@@ -396,29 +451,48 @@ def train_content_classifier(
         num_workers=max(workers, 1),
     )
     pin_memory = device.type == "cuda"
+    target_train_dataset = None
     validation_loader = None
-    if validation_dir is not None and validation_fraction > 0:
+    validation_writer_ids = []
+    if validation_dir is None:
+        raise ValueError(
+            "validation_dir is required to select the best checkpoint"
+        )
+    if validation_dir is not None:
         validation_full = ContentImageDataset(validation_dir)
-        if validation_fraction >= 1:
-            validation_dataset = validation_full
-        else:
-            _, validation_indices = _stratified_split(
-                validation_full.labels, validation_fraction, seed
+        (
+            target_train_indices,
+            validation_indices,
+            validation_writer_ids,
+        ) = _writer_holdout_split(
+            validation_full, validation_writers, seed
+        )
+        target_train_dataset = Subset(
+            validation_full, target_train_indices
+        )
+        if validation_indices:
+            validation_loader = DataLoader(
+                Subset(validation_full, validation_indices),
+                batch_size=batch_size,
+                shuffle=False,
+                num_workers=0,
+                pin_memory=pin_memory,
             )
-            validation_dataset = Subset(
-                validation_full, validation_indices
-            )
-        validation_loader = DataLoader(
-            validation_dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=workers,
-            pin_memory=pin_memory,
-            persistent_workers=workers > 0,
+        print(
+            "Content split: "
+            f"source_train={source_train_dataset.num_samples} "
+            f"target_train={len(target_train_indices)} "
+            f"validation={len(validation_indices)} "
+            f"validation_writers={validation_writer_ids}",
+            flush=True,
+        )
+    if validation_loader is None:
+        raise ValueError(
+            "validation_writers must hold out at least one writer"
         )
 
     model = Content_Cls(
-        num_classes=train_dataset.num_classes,
+        num_classes=source_train_dataset.num_classes,
         backbone_name=BACKBONE_NAME,
         pretrained_backbone=pretrained_backbone,
     ).to(device)
@@ -434,28 +508,41 @@ def train_content_classifier(
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if save_every < 0:
-        raise ValueError("save_every must be non-negative")
-    latest_path = output_path.with_name(
-        f"{output_path.stem}_last{output_path.suffix}"
-    )
     best_accuracy = -1.0
+    best_checkpoint_path = None
 
     for epoch in range(epochs):
-        train_dataset.set_epoch(epoch)
-        train_loader = DataLoader(
-            train_dataset,
+        source_train_dataset.set_epoch(epoch)
+        source_train_loader = DataLoader(
+            source_train_dataset,
             batch_size=None,
             num_workers=workers,
             pin_memory=pin_memory,
+        )
+        train_loaders = [source_train_loader]
+        if target_train_dataset is not None and len(target_train_dataset):
+            generator = torch.Generator().manual_seed(seed + epoch)
+            train_loaders.append(
+                DataLoader(
+                    target_train_dataset,
+                    batch_size=batch_size,
+                    shuffle=True,
+                    num_workers=0,
+                    pin_memory=pin_memory,
+                    generator=generator,
+                )
+            )
+        total_batches = sum(len(loader) for loader in train_loaders)
+        train_batches = _interleave_loaders(
+            train_loaders, seed + epoch * 100003
         )
         model.train()
         correct = 0
         total = 0
         total_loss = 0.0
         progress = tqdm(
-            train_loader,
-            total=len(train_loader),
+            train_batches,
+            total=total_batches,
             desc=f"Content {epoch + 1}/{epochs}",
             unit="batch",
             dynamic_ncols=True,
@@ -485,45 +572,43 @@ def train_content_classifier(
             )
         scheduler.step()
 
-        validation_accuracy = None
-        if validation_loader is not None:
-            validation_accuracy = evaluate_content_score(
-                model, validation_loader, device
-            )
-            score = validation_accuracy
-        else:
-            score = correct / max(total, 1)
+        train_accuracy = correct / max(total, 1)
+        validation_accuracy = evaluate_content_score(
+            model, validation_loader, device
+        )
 
         print(
             f"epoch={epoch + 1} "
             f"loss={total_loss / max(total, 1):.4f} "
-            f"train_acc={correct / max(total, 1):.4f} "
+            f"train_acc={train_accuracy:.4f} "
             f"val_acc={validation_accuracy}",
             flush=True,
         )
         checkpoint = {
             "state_dict": model.state_dict(),
-            "num_classes": train_dataset.num_classes,
+            "num_classes": source_train_dataset.num_classes,
             "in_channels": 1,
             "backbone": BACKBONE_NAME,
             "image_size": IMAGE_SIZE,
             "epoch": epoch + 1,
+            "train_accuracy": train_accuracy,
             "val_accuracy": validation_accuracy,
+            "validation_writer_ids": validation_writer_ids,
+            "split_seed": seed,
         }
-        torch.save(checkpoint, latest_path)
-        if save_every and (
-            (epoch + 1) % save_every == 0 or epoch + 1 == epochs
-        ):
-            epoch_path = output_path.with_name(
-                f"{output_path.stem}_epoch{epoch + 1:03d}"
-                f"{output_path.suffix}"
+        if validation_accuracy > best_accuracy:
+            checkpoint_path = _save_best_checkpoint(
+                checkpoint,
+                output_path,
+                train_accuracy,
+                validation_accuracy,
+                best_checkpoint_path,
             )
-            torch.save(checkpoint, epoch_path)
-            print(f"saved epoch checkpoint: {epoch_path}", flush=True)
-        if score > best_accuracy:
-            best_accuracy = score
-            torch.save(checkpoint, output_path)
-            print(f"saved best checkpoint: {output_path}", flush=True)
+            best_accuracy = validation_accuracy
+            best_checkpoint_path = checkpoint_path
+            print(
+                f"saved best checkpoint: {checkpoint_path}", flush=True
+            )
 
     return best_accuracy
 
@@ -547,13 +632,18 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--save-every", type=int, default=5)
-    parser.add_argument("--validation-fraction", type=float, default=1.0)
+    parser.add_argument(
+        "--validation-writers",
+        type=int,
+        default=5,
+        help="Number of target writers held out exclusively for validation",
+    )
     parser.add_argument("--seed", type=int, default=1001)
     parser.add_argument("--max-writers", type=int, default=None)
     parser.add_argument(
         "--pretrained-backbone",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="Use ImageNet-pretrained ResNet50 layers for the classifier",
     )
     parser.add_argument("--device", default=None)
@@ -566,10 +656,9 @@ if __name__ == "__main__":
         batch_size=args.batch_size,
         learning_rate=args.lr,
         workers=args.workers,
-        validation_fraction=args.validation_fraction,
+        validation_writers=args.validation_writers,
         seed=args.seed,
         device=args.device,
         max_writers=args.max_writers,
         pretrained_backbone=args.pretrained_backbone,
-        save_every=args.save_every,
     )

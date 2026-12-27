@@ -43,6 +43,21 @@ IMAGE_TRANSFORM = transforms.Compose(
 )
 
 
+def _resolve_checkpoint_path(path):
+    path = Path(path)
+    candidates = []
+    pattern = f"{path.stem}_train*_val*{path.suffix}"
+    for candidate in path.parent.glob(pattern):
+        try:
+            val_accuracy = float(candidate.stem.rsplit("_val", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        candidates.append((val_accuracy, candidate))
+    if candidates:
+        return max(candidates, key=lambda item: item[0])[1]
+    return path
+
+
 def _read_lmdb_image(env, key):
     with env.begin() as transaction:
         value = transaction.get(key.encode("utf-8"))
@@ -82,6 +97,7 @@ def build_style_classifier(
     device = torch.device(device)
     checkpoint_metadata = {}
     if pretrained_model:
+        pretrained_model = _resolve_checkpoint_path(pretrained_model)
         state = torch.load(pretrained_model, map_location="cpu")
         if isinstance(state, dict) and "state_dict" in state:
             checkpoint_metadata = state
@@ -304,6 +320,29 @@ def _triplet_loss(group_embeddings, labels, criterion):
     return criterion(anchor, positive, negative)
 
 
+def _scored_checkpoint_path(output_path, train_accuracy, val_accuracy):
+    return output_path.with_name(
+        f"{output_path.stem}_train{train_accuracy:.4f}"
+        f"_val{val_accuracy:.4f}{output_path.suffix}"
+    )
+
+
+def _save_best_checkpoint(
+    checkpoint,
+    output_path,
+    train_accuracy,
+    val_accuracy,
+    previous_path=None,
+):
+    checkpoint_path = _scored_checkpoint_path(
+        output_path, train_accuracy, val_accuracy
+    )
+    torch.save(checkpoint, checkpoint_path)
+    if previous_path is not None and previous_path != checkpoint_path:
+        previous_path.unlink(missing_ok=True)
+    return checkpoint_path
+
+
 def _stratified_split(labels, validation_fraction, seed):
     rng = random.Random(seed)
     grouped = defaultdict(list)
@@ -334,8 +373,7 @@ def train_style_classifier(
     seed=1001,
     device=None,
     max_writers=None,
-    pretrained_backbone=False,
-    save_every=5,
+    pretrained_backbone=True,
 ):
     if not 0 <= validation_fraction <= 1:
         raise ValueError("validation_fraction must be between 0 and 1")
@@ -410,6 +448,10 @@ def train_style_classifier(
         if validation_dataset is not None
         else None
     )
+    if validation_loader is None:
+        raise ValueError(
+            "validation_fraction must reserve validation samples"
+        )
 
     model = Content_Cls(
         num_classes=num_classes,
@@ -430,12 +472,8 @@ def train_style_classifier(
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if save_every < 0:
-        raise ValueError("save_every must be non-negative")
-    latest_path = output_path.with_name(
-        f"{output_path.stem}_last{output_path.suffix}"
-    )
     best_accuracy = -1.0
+    best_checkpoint_path = None
     triplet_criterion = torch.nn.TripletMarginLoss(
         margin=TRIPLET_MARGIN, p=2
     )
@@ -517,14 +555,10 @@ def train_style_classifier(
             )
         scheduler.step()
 
-        validation_accuracy = None
-        if validation_loader is not None:
-            validation_accuracy = evaluate_style_score(
-                model, validation_loader, device
-            )
-            score = validation_accuracy
-        else:
-            score = correct / max(total, 1)
+        train_accuracy = correct / max(total, 1)
+        validation_accuracy = evaluate_style_score(
+            model, validation_loader, device
+        )
 
         print(
             f"epoch={epoch + 1} "
@@ -533,7 +567,7 @@ def train_style_classifier(
             f"{classification_loss_total / max(loss_group_total, 1):.4f} "
             f"triplet_loss="
             f"{triplet_loss_total / max(loss_group_total, 1):.4f} "
-            f"train_acc={correct / max(total, 1):.4f} "
+            f"train_acc={train_accuracy:.4f} "
             f"val_acc={validation_accuracy}",
             flush=True,
         )
@@ -552,22 +586,22 @@ def train_style_classifier(
             "triplet_weight": TRIPLET_WEIGHT,
             "image_size": IMAGE_SIZE,
             "epoch": epoch + 1,
+            "train_accuracy": train_accuracy,
             "val_accuracy": validation_accuracy,
         }
-        torch.save(checkpoint, latest_path)
-        if save_every and (
-            (epoch + 1) % save_every == 0 or epoch + 1 == epochs
-        ):
-            epoch_path = output_path.with_name(
-                f"{output_path.stem}_epoch{epoch + 1:03d}"
-                f"{output_path.suffix}"
+        if validation_accuracy > best_accuracy:
+            checkpoint_path = _save_best_checkpoint(
+                checkpoint,
+                output_path,
+                train_accuracy,
+                validation_accuracy,
+                best_checkpoint_path,
             )
-            torch.save(checkpoint, epoch_path)
-            print(f"saved epoch checkpoint: {epoch_path}", flush=True)
-        if score > best_accuracy:
-            best_accuracy = score
-            torch.save(checkpoint, output_path)
-            print(f"saved best checkpoint: {output_path}", flush=True)
+            best_accuracy = validation_accuracy
+            best_checkpoint_path = checkpoint_path
+            print(
+                f"saved best checkpoint: {checkpoint_path}", flush=True
+            )
     return best_accuracy
 
 
@@ -677,6 +711,5 @@ if __name__ == "__main__":
         seed=1001,
         device=None,
         max_writers=None,
-        pretrained_backbone=False,
-        save_every=5,
+        pretrained_backbone=True,
     )
