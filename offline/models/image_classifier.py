@@ -64,9 +64,6 @@ class Content_TR(nn.Module):
                 padding=3,
                 bias=False,
             )
-            nn.init.kaiming_normal_(
-                input_conv.weight, mode="fan_out", nonlinearity="relu"
-            )
         backbone_layers = list(backbone.children())[1:-2]
         backbone_layers[2] = nn.Identity()
         self.feature_encoder = nn.Sequential(

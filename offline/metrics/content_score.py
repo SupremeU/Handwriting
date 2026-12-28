@@ -239,30 +239,10 @@ def _writer_holdout_split(dataset, validation_writers, seed):
     return train_indices, validation_indices, validation_writer_ids
 
 
-def _build_lr_scheduler(optimizer, epochs, steps_per_epoch):
-    total_steps = max(epochs * steps_per_epoch, 1)
+def _build_lr_scheduler(optimizer, epochs):
     return torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=total_steps
+        optimizer, T_max=max(epochs, 1)
     )
-
-
-def _resnet_optimizer_groups(model):
-    decay = []
-    no_decay = []
-    for name, parameter in model.named_parameters():
-        if not parameter.requires_grad:
-            continue
-        if (
-            parameter.ndim == 1
-            or name.endswith(".bias")
-        ):
-            no_decay.append(parameter)
-        else:
-            decay.append(parameter)
-    return [
-        {"params": decay, "weight_decay": WEIGHT_DECAY},
-        {"params": no_decay, "weight_decay": 0.0},
-    ]
 
 
 def _scored_checkpoint_path(output_path, train_accuracy, val_accuracy):
@@ -368,12 +348,11 @@ def train_content_classifier(
         pretrained_backbone=pretrained_backbone,
     ).to(device)
     optimizer = torch.optim.AdamW(
-        _resnet_optimizer_groups(model),
+        model.parameters(),
         lr=learning_rate,
+        weight_decay=WEIGHT_DECAY,
     )
-    scheduler = _build_lr_scheduler(
-        optimizer, epochs, len(train_loader)
-    )
+    scheduler = _build_lr_scheduler(optimizer, epochs)
     use_amp = (
         device.type == "cuda" and torch.cuda.is_bf16_supported()
     )
@@ -412,7 +391,6 @@ def train_content_classifier(
                 )
             loss.backward()
             optimizer.step()
-            scheduler.step()
 
             total_loss += loss.item() * labels.numel()
             correct += (
@@ -424,6 +402,7 @@ def train_content_classifier(
                 acc=f"{correct / max(total, 1):.4f}",
                 lr=f"{optimizer.param_groups[0]['lr']:.2e}",
             )
+        scheduler.step()
         train_accuracy = correct / max(total, 1)
         validation_accuracy = evaluate_content_score(
             model, validation_loader, device
@@ -449,6 +428,8 @@ def train_content_classifier(
             "pretrained_backbone": False,
             "warmup_steps": 0,
             "weight_decay": WEIGHT_DECAY,
+            "weight_decay_scope": "all_parameters",
+            "scheduler_interval": "epoch",
             "label_smoothing": LABEL_SMOOTHING,
             "epoch": epoch + 1,
             "train_accuracy": train_accuracy,
