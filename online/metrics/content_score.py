@@ -21,7 +21,7 @@ from models.image_classifier import Content_Cls
 
 IMAGE_SIZE = 64
 BACKBONE_NAME = "vit_s8"
-WARMUP_EPOCHS = 5
+WARMUP_STEPS = 2000
 WEIGHT_DECAY = 0.05
 LABEL_SMOOTHING = 0.1
 ONLINE_DIR = Path(__file__).resolve().parents[1]
@@ -215,7 +215,7 @@ def _interleave_loaders(loaders, seed):
 
 def _build_lr_scheduler(optimizer, epochs, steps_per_epoch):
     total_steps = max(epochs * steps_per_epoch, 1)
-    warmup_steps = min(WARMUP_EPOCHS * steps_per_epoch, total_steps)
+    warmup_steps = min(WARMUP_STEPS, total_steps)
 
     def lr_multiplier(step):
         if warmup_steps and step < warmup_steps:
@@ -627,6 +627,7 @@ def train_content_classifier(
             progress.set_postfix(
                 loss=f"{loss.item():.4f}",
                 acc=f"{correct / max(total, 1):.4f}",
+                lr=f"{optimizer.param_groups[0]['lr']:.2e}",
             )
         train_accuracy = correct / max(total, 1)
         validation_accuracy = evaluate_content_score(
@@ -651,7 +652,7 @@ def train_content_classifier(
             "depth": 12,
             "num_heads": 6,
             "drop_path": 0.1,
-            "warmup_epochs": WARMUP_EPOCHS,
+            "warmup_steps": WARMUP_STEPS,
             "weight_decay": WEIGHT_DECAY,
             "label_smoothing": LABEL_SMOOTHING,
             "epoch": epoch + 1,
