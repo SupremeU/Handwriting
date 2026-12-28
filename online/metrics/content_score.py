@@ -21,7 +21,6 @@ from models.image_classifier import Content_Cls
 
 IMAGE_SIZE = 64
 BACKBONE_NAME = "vit_s8"
-WARMUP_STEPS = 2000
 WEIGHT_DECAY = 0.05
 LABEL_SMOOTHING = 0.1
 ONLINE_DIR = Path(__file__).resolve().parents[1]
@@ -215,21 +214,8 @@ def _interleave_loaders(loaders, seed):
 
 def _build_lr_scheduler(optimizer, epochs, steps_per_epoch):
     total_steps = max(epochs * steps_per_epoch, 1)
-    warmup_steps = min(WARMUP_STEPS, total_steps)
-
-    def lr_multiplier(step):
-        if warmup_steps and step < warmup_steps:
-            return max(step / warmup_steps, 1e-3)
-        cosine_steps = total_steps - warmup_steps
-        if cosine_steps <= 0:
-            return 1.0
-        progress = min(
-            (step - warmup_steps) / cosine_steps, 1.0
-        )
-        return 0.5 * (1.0 + math.cos(math.pi * progress))
-
-    return torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lr_lambda=lr_multiplier
+    return torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=total_steps
     )
 
 
@@ -652,7 +638,7 @@ def train_content_classifier(
             "depth": 12,
             "num_heads": 6,
             "drop_path": 0.1,
-            "warmup_steps": WARMUP_STEPS,
+            "warmup_steps": 0,
             "weight_decay": WEIGHT_DECAY,
             "label_smoothing": LABEL_SMOOTHING,
             "epoch": epoch + 1,
