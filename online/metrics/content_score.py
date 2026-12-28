@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset, IterableDataset, Subset
+from torch.utils.data import DataLoader, Dataset, IterableDataset
 from torchvision import transforms
 from tqdm import tqdm
 
@@ -174,42 +174,6 @@ class GeneratedContentImageDataset(Dataset):
         with Image.open(path) as image:
             image = IMAGE_TRANSFORM(image.convert("L"))
         return image, label
-
-
-def _writer_holdout_split(dataset, validation_writers, seed):
-    writer_count = len(dataset.writer_ids)
-    if not 0 <= validation_writers < writer_count:
-        raise ValueError(
-            "validation_writers must be between 0 and "
-            f"{writer_count - 1}"
-        )
-
-    rng = random.Random(seed)
-    validation_writer_indices = set(
-        rng.sample(range(writer_count), validation_writers)
-    )
-    train_indices = []
-    validation_indices = []
-    for sample_index, writer_index in enumerate(dataset.sample_writers):
-        if writer_index in validation_writer_indices:
-            validation_indices.append(sample_index)
-        else:
-            train_indices.append(sample_index)
-    validation_writer_ids = [
-        dataset.writer_ids[index]
-        for index in sorted(validation_writer_indices)
-    ]
-    return train_indices, validation_indices, validation_writer_ids
-
-
-def _interleave_loaders(loaders, seed):
-    schedule = []
-    for loader_index, loader in enumerate(loaders):
-        schedule.extend([loader_index] * len(loader))
-    random.Random(seed).shuffle(schedule)
-    iterators = [iter(loader) for loader in loaders]
-    for loader_index in schedule:
-        yield next(iterators[loader_index])
 
 
 def _build_lr_scheduler(optimizer, epochs):
@@ -440,7 +404,6 @@ def train_content_classifier(
     batch_size=128,
     learning_rate=3e-4,
     workers=8,
-    validation_writers=5,
     seed=1001,
     device=None,
     max_writers=None,
@@ -462,45 +425,27 @@ def train_content_classifier(
         num_workers=max(workers, 1),
     )
     pin_memory = device.type == "cuda"
-    target_train_dataset = None
-    validation_loader = None
-    validation_writer_ids = []
     if validation_dir is None:
         raise ValueError(
             "validation_dir is required to select the best checkpoint"
         )
-    if validation_dir is not None:
-        validation_full = ContentImageDataset(validation_dir)
-        (
-            target_train_indices,
-            validation_indices,
-            validation_writer_ids,
-        ) = _writer_holdout_split(
-            validation_full, validation_writers, seed
-        )
-        target_train_dataset = Subset(
-            validation_full, target_train_indices
-        )
-        if validation_indices:
-            validation_loader = DataLoader(
-                Subset(validation_full, validation_indices),
-                batch_size=batch_size,
-                shuffle=False,
-                num_workers=0,
-                pin_memory=pin_memory,
-            )
-        print(
-            "Content split: "
-            f"source_train={source_train_dataset.num_samples} "
-            f"target_train={len(target_train_indices)} "
-            f"validation={len(validation_indices)} "
-            f"validation_writers={validation_writer_ids}",
-            flush=True,
-        )
-    if validation_loader is None:
-        raise ValueError(
-            "validation_writers must hold out at least one writer"
-        )
+    validation_dataset = ContentImageDataset(validation_dir)
+    validation_writer_ids = list(validation_dataset.writer_ids)
+    validation_loader = DataLoader(
+        validation_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=pin_memory,
+    )
+    print(
+        "Content split: "
+        f"source_train={source_train_dataset.num_samples} "
+        "target_train=0 "
+        f"validation={len(validation_dataset)} "
+        f"validation_writers={validation_writer_ids}",
+        flush=True,
+    )
 
     model = Content_Cls(
         num_classes=source_train_dataset.num_classes,
@@ -530,30 +475,13 @@ def train_content_classifier(
             num_workers=workers,
             pin_memory=pin_memory,
         )
-        train_loaders = [source_train_loader]
-        if target_train_dataset is not None and len(target_train_dataset):
-            generator = torch.Generator().manual_seed(seed + epoch)
-            train_loaders.append(
-                DataLoader(
-                    target_train_dataset,
-                    batch_size=batch_size,
-                    shuffle=True,
-                    num_workers=0,
-                    pin_memory=pin_memory,
-                    generator=generator,
-                )
-            )
-        total_batches = sum(len(loader) for loader in train_loaders)
-        train_batches = _interleave_loaders(
-            train_loaders, seed + epoch * 100003
-        )
         model.train()
         correct = 0
         total = 0
         total_loss = 0.0
         progress = tqdm(
-            train_batches,
-            total=total_batches,
+            source_train_loader,
+            total=len(source_train_loader),
             desc=f"Content {epoch + 1}/{epochs}",
             unit="batch",
             dynamic_ncols=True,
@@ -620,6 +548,7 @@ def train_content_classifier(
             "train_accuracy": train_accuracy,
             "val_accuracy": validation_accuracy,
             "validation_writer_ids": validation_writer_ids,
+            "validation_scope": "full_test_set",
             "split_seed": seed,
         }
         if validation_accuracy > best_accuracy:
@@ -662,12 +591,6 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument(
-        "--validation-writers",
-        type=int,
-        default=5,
-        help="Number of target writers held out exclusively for validation",
-    )
     parser.add_argument("--seed", type=int, default=1001)
     parser.add_argument("--max-writers", type=int, default=None)
     parser.add_argument("--device", default=None)
@@ -680,7 +603,6 @@ if __name__ == "__main__":
         batch_size=args.batch_size,
         learning_rate=args.lr,
         workers=args.workers,
-        validation_writers=args.validation_writers,
         seed=args.seed,
         device=args.device,
         max_writers=args.max_writers,
