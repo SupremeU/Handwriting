@@ -35,9 +35,9 @@ from models.image_classifier import Content_Cls
 
 
 IMAGE_SIZE = 64
-BACKBONE_NAME = "vit_s8"
-WEIGHT_DECAY = 0.05
-LABEL_SMOOTHING = 0.1
+BACKBONE_NAME = "convnext_tiny"
+WEIGHT_DECAY = 0.01
+LABEL_SMOOTHING = 0.0
 IMAGE_TRANSFORM = transforms.Compose(
     [
         transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
@@ -246,7 +246,7 @@ def _build_lr_scheduler(optimizer, epochs, steps_per_epoch):
     )
 
 
-def _vit_optimizer_groups(model):
+def _convnext_optimizer_groups(model):
     decay = []
     no_decay = []
     for name, parameter in model.named_parameters():
@@ -255,8 +255,7 @@ def _vit_optimizer_groups(model):
         if (
             parameter.ndim == 1
             or name.endswith(".bias")
-            or name.endswith(".cls_token")
-            or name.endswith(".pos_embed")
+            or name.endswith(".layer_scale")
         ):
             no_decay.append(parameter)
         else:
@@ -297,7 +296,7 @@ def train_content_classifier(
     *,
     epochs=100,
     batch_size=128,
-    learning_rate=3e-4,
+    learning_rate=1e-4,
     workers=8,
     validation_writers=5,
     seed=1001,
@@ -370,7 +369,7 @@ def train_content_classifier(
         pretrained_backbone=pretrained_backbone,
     ).to(device)
     optimizer = torch.optim.AdamW(
-        _vit_optimizer_groups(model),
+        _convnext_optimizer_groups(model),
         lr=learning_rate,
     )
     scheduler = _build_lr_scheduler(
@@ -443,10 +442,9 @@ def train_content_classifier(
             "in_channels": 3,
             "backbone": BACKBONE_NAME,
             "image_size": IMAGE_SIZE,
-            "patch_size": 8,
-            "embed_dim": 384,
-            "depth": 12,
-            "num_heads": 6,
+            "stem_patch_size": 4,
+            "stage_depths": [3, 3, 9, 3],
+            "stage_dims": [96, 192, 384, 768],
             "drop_path": 0.1,
             "warmup_steps": 0,
             "weight_decay": WEIGHT_DECAY,
@@ -540,7 +538,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument(
         "--validation-writers",

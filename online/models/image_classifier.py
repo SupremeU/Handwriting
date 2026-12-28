@@ -1,12 +1,12 @@
-import torch
 from torch import nn
+from torchvision.models import convnext_tiny
 
-from .style_encoder import DropPath, Mlp, MultiScaleFormer
+from .style_encoder import MultiScaleFormer
 
 
-CONTENT_BACKBONE_NAME = "vit_s8"
+CONTENT_BACKBONE_NAME = "convnext_tiny"
 STYLE_BACKBONE_NAME = "multiscaleformer_style"
-VIT_FEATURE_DIM = 384
+CONVNEXT_FEATURE_DIM = 768
 STYLE_FEATURE_DIM = 512
 
 
@@ -30,85 +30,27 @@ def _build_multiscaleformer(in_channels):
     )
 
 
-class _ViTBlock(nn.Module):
-    def __init__(self, drop_path):
-        super().__init__()
-        self.norm1 = nn.LayerNorm(VIT_FEATURE_DIM)
-        self.attention = nn.MultiheadAttention(
-            VIT_FEATURE_DIM,
-            num_heads=6,
-            dropout=0.0,
-            bias=True,
-            batch_first=True,
-        )
-        self.drop_path1 = DropPath(drop_path)
-        self.norm2 = nn.LayerNorm(VIT_FEATURE_DIM)
-        self.mlp = Mlp(
-            VIT_FEATURE_DIM,
-            VIT_FEATURE_DIM * 4,
-            act_layer=nn.GELU,
-            drop=0.0,
-        )
-        self.drop_path2 = DropPath(drop_path)
-
-    def forward(self, x):
-        normalized = self.norm1(x)
-        attended = self.attention(
-            normalized, normalized, normalized, need_weights=False
-        )[0]
-        x = x + self.drop_path1(attended)
-        return x + self.drop_path2(self.mlp(self.norm2(x)))
-
-
-class _ViTSmallPatch8(nn.Module):
-    """ViT-S/8 for 64x64 handwriting images."""
-
-    def __init__(self, in_channels):
-        super().__init__()
-        self.patch_embed = nn.Conv2d(
+def _build_convnext_tiny(in_channels):
+    model = convnext_tiny(
+        weights=None,
+        stochastic_depth_prob=0.1,
+    )
+    if in_channels != 3:
+        stem = nn.Conv2d(
             in_channels,
-            VIT_FEATURE_DIM,
-            kernel_size=8,
-            stride=8,
+            96,
+            kernel_size=4,
+            stride=4,
         )
-        self.cls_token = nn.Parameter(
-            torch.zeros(1, 1, VIT_FEATURE_DIM)
-        )
-        self.pos_embed = nn.Parameter(
-            torch.zeros(1, 65, VIT_FEATURE_DIM)
-        )
-        drop_path_rates = torch.linspace(0, 0.1, 12).tolist()
-        self.blocks = nn.ModuleList(
-            [_ViTBlock(rate) for rate in drop_path_rates]
-        )
-        self.norm = nn.LayerNorm(VIT_FEATURE_DIM)
-        self.apply(self._init_weights)
-        nn.init.trunc_normal_(self.cls_token, std=0.02)
-        nn.init.trunc_normal_(self.pos_embed, std=0.02)
-
-    @staticmethod
-    def _init_weights(module):
-        if isinstance(module, (nn.Linear, nn.Conv2d)):
-            nn.init.trunc_normal_(module.weight, std=0.02)
-            if module.bias is not None:
-                nn.init.zeros_(module.bias)
-        elif isinstance(module, nn.LayerNorm):
-            nn.init.ones_(module.weight)
-            nn.init.zeros_(module.bias)
-
-    def forward(self, x):
-        if x.shape[-2:] != (64, 64):
-            raise ValueError(f"ViT-S/8 expects 64x64 input, got {x.shape}")
-        x = self.patch_embed(x).flatten(2).transpose(1, 2)
-        cls_token = self.cls_token.expand(x.shape[0], -1, -1)
-        x = torch.cat((cls_token, x), dim=1) + self.pos_embed
-        for block in self.blocks:
-            x = block(x)
-        return self.norm(x)[:, 0]
+        nn.init.trunc_normal_(stem.weight, std=0.02)
+        nn.init.zeros_(stem.bias)
+        model.features[0][0] = stem
+    model.classifier[2] = nn.Identity()
+    return model
 
 
 class Content_TR(nn.Module):
-    """ViT-S/8 feature extractor for online handwriting."""
+    """ConvNeXt-Tiny feature extractor for online handwriting."""
 
     def __init__(
         self,
@@ -121,8 +63,8 @@ class Content_TR(nn.Module):
             raise ValueError(f"Unsupported backbone {backbone_name!r}")
         if pretrained_backbone:
             raise ValueError("The score encoder is trained from scratch")
-        self.backbone = _ViTSmallPatch8(in_channels=1)
-        self.num_features = VIT_FEATURE_DIM
+        self.backbone = _build_convnext_tiny(in_channels=1)
+        self.num_features = CONVNEXT_FEATURE_DIM
 
     def forward(self, x):
         return self.backbone(x)
