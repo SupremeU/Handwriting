@@ -1,5 +1,6 @@
 import argparse
 import io
+import math
 import os
 import pickle
 import random
@@ -35,7 +36,10 @@ from models.image_classifier import Content_Cls
 
 
 IMAGE_SIZE = 64
-BACKBONE_NAME = "multiscaleformer_style"
+BACKBONE_NAME = "vit_s8"
+WARMUP_EPOCHS = 5
+WEIGHT_DECAY = 0.05
+LABEL_SMOOTHING = 0.1
 IMAGE_TRANSFORM = transforms.Compose(
     [
         transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
@@ -237,6 +241,47 @@ def _writer_holdout_split(dataset, validation_writers, seed):
     return train_indices, validation_indices, validation_writer_ids
 
 
+def _build_lr_scheduler(optimizer, epochs, steps_per_epoch):
+    total_steps = max(epochs * steps_per_epoch, 1)
+    warmup_steps = min(WARMUP_EPOCHS * steps_per_epoch, total_steps)
+
+    def lr_multiplier(step):
+        if warmup_steps and step < warmup_steps:
+            return max(step / warmup_steps, 1e-3)
+        cosine_steps = total_steps - warmup_steps
+        if cosine_steps <= 0:
+            return 1.0
+        progress = min(
+            (step - warmup_steps) / cosine_steps, 1.0
+        )
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lr_lambda=lr_multiplier
+    )
+
+
+def _vit_optimizer_groups(model):
+    decay = []
+    no_decay = []
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        if (
+            parameter.ndim == 1
+            or name.endswith(".bias")
+            or name.endswith(".cls_token")
+            or name.endswith(".pos_embed")
+        ):
+            no_decay.append(parameter)
+        else:
+            decay.append(parameter)
+    return [
+        {"params": decay, "weight_decay": WEIGHT_DECAY},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+
+
 def _scored_checkpoint_path(output_path, train_accuracy, val_accuracy):
     return output_path.with_name(
         f"{output_path.stem}_{BACKBONE_NAME}"
@@ -340,10 +385,11 @@ def train_content_classifier(
         pretrained_backbone=pretrained_backbone,
     ).to(device)
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=learning_rate, weight_decay=1e-4
+        _vit_optimizer_groups(model),
+        lr=learning_rate,
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(epochs, 1)
+    scheduler = _build_lr_scheduler(
+        optimizer, epochs, len(train_loader)
     )
     use_amp = (
         device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -376,9 +422,14 @@ def train_content_classifier(
                 enabled=use_amp,
             ):
                 logits = model(images)
-                loss = F.cross_entropy(logits, labels)
+                loss = F.cross_entropy(
+                    logits,
+                    labels,
+                    label_smoothing=LABEL_SMOOTHING,
+                )
             loss.backward()
             optimizer.step()
+            scheduler.step()
 
             total_loss += loss.item() * labels.numel()
             correct += (
@@ -389,8 +440,6 @@ def train_content_classifier(
                 loss=f"{loss.item():.4f}",
                 acc=f"{correct / max(total, 1):.4f}",
             )
-        scheduler.step()
-
         train_accuracy = correct / max(total, 1)
         validation_accuracy = evaluate_content_score(
             model, validation_loader, device
@@ -408,6 +457,14 @@ def train_content_classifier(
             "in_channels": 3,
             "backbone": BACKBONE_NAME,
             "image_size": IMAGE_SIZE,
+            "patch_size": 8,
+            "embed_dim": 384,
+            "depth": 12,
+            "num_heads": 6,
+            "drop_path": 0.1,
+            "warmup_epochs": WARMUP_EPOCHS,
+            "weight_decay": WEIGHT_DECAY,
+            "label_smoothing": LABEL_SMOOTHING,
             "epoch": epoch + 1,
             "train_accuracy": train_accuracy,
             "val_accuracy": validation_accuracy,
