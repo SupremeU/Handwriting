@@ -125,16 +125,18 @@ class Content_Cls(nn.Module):
 
     def _reset_non_backbone_parameters(self):
         modules = [
-            self.feature_ext.projection,
-            self.feature_ext.position,
             self.feature_ext.encoder,
+            self.feature_ext.position,
             self.cls_head,
         ]
+        if isinstance(self.feature_ext.projection, nn.Linear):
+            modules.append(self.feature_ext.projection)
         for module in modules:
             for parameter in module.parameters():
                 if parameter.dim() > 1:
                     nn.init.xavier_uniform_(parameter)
-        nn.init.zeros_(self.cls_head.bias)
+        if self.cls_head.bias is not None:
+            nn.init.zeros_(self.cls_head.bias)
 
     def encode(self, x):
         return self.feature_ext(x).mean(dim=0)
