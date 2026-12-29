@@ -417,12 +417,9 @@ def train_content_classifier(
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
 
-    source_train_dataset = ContentTrainBatches(
+    source_train_dataset = ContentImageDataset(
         image_dir,
-        batch_size=batch_size,
-        seed=seed,
         max_writers=max_writers,
-        num_workers=max(workers, 1),
     )
     pin_memory = device.type == "cuda"
     if validation_dir is None:
@@ -431,16 +428,25 @@ def train_content_classifier(
         )
     validation_dataset = ContentImageDataset(validation_dir)
     validation_writer_ids = list(validation_dataset.writer_ids)
+    common = dict(
+        batch_size=batch_size,
+        num_workers=workers,
+        pin_memory=pin_memory,
+        persistent_workers=workers > 0,
+    )
+    source_train_loader = DataLoader(
+        source_train_dataset,
+        shuffle=True,
+        **common,
+    )
     validation_loader = DataLoader(
         validation_dataset,
-        batch_size=batch_size,
         shuffle=False,
-        num_workers=0,
-        pin_memory=pin_memory,
+        **common,
     )
     print(
         "Content split: "
-        f"source_train={source_train_dataset.num_samples} "
+        f"source_train={len(source_train_dataset)} "
         "target_train=0 "
         f"validation={len(validation_dataset)} "
         f"validation_writers={validation_writer_ids}",
@@ -468,13 +474,6 @@ def train_content_classifier(
     best_checkpoint_path = None
 
     for epoch in range(epochs):
-        source_train_dataset.set_epoch(epoch)
-        source_train_loader = DataLoader(
-            source_train_dataset,
-            batch_size=None,
-            num_workers=workers,
-            pin_memory=pin_memory,
-        )
         model.train()
         correct = 0
         total = 0
