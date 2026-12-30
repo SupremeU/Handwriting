@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset, Subset
 from torchvision import transforms
 from tqdm import tqdm
 
@@ -23,6 +23,19 @@ except ImportError:
     from generated_grid import (
         GeneratedImageGrid,
         gb2312_level1_characters,
+    )
+
+try:
+    from .content_split import (
+        VALIDATION_SAMPLES_PER_CLASS,
+        VALIDATION_SPLIT_SEED,
+        split_content_test_indices,
+    )
+except ImportError:
+    from content_split import (
+        VALIDATION_SAMPLES_PER_CLASS,
+        VALIDATION_SPLIT_SEED,
+        split_content_test_indices,
     )
 
 
@@ -48,18 +61,19 @@ IMAGE_TRANSFORM = transforms.Compose(
 
 def _resolve_checkpoint_path(path):
     path = Path(path)
-    candidates = []
-    pattern = (
-        f"{path.stem}_{BACKBONE_NAME}_train*_val*{path.suffix}"
-    )
-    for candidate in path.parent.glob(pattern):
-        try:
-            val_accuracy = float(candidate.stem.rsplit("_val", 1)[1])
-        except (IndexError, ValueError):
-            continue
-        candidates.append((val_accuracy, candidate))
-    if candidates:
-        return max(candidates, key=lambda item: item[0])[1]
+    for pattern in (
+        f"{path.stem}_{BACKBONE_NAME}_val10_train*_val*{path.suffix}",
+        f"{path.stem}_{BACKBONE_NAME}_train*_val*{path.suffix}",
+    ):
+        candidates = []
+        for candidate in path.parent.glob(pattern):
+            try:
+                val_accuracy = float(candidate.stem.rsplit("_val", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            candidates.append((val_accuracy, candidate))
+        if candidates:
+            return max(candidates, key=lambda item: item[0])[1]
     return path
 
 
@@ -220,7 +234,7 @@ def _build_lr_scheduler(optimizer, epochs):
 
 def _scored_checkpoint_path(output_path, train_accuracy, val_accuracy):
     return output_path.with_name(
-        f"{output_path.stem}_{BACKBONE_NAME}"
+        f"{output_path.stem}_{BACKBONE_NAME}_val10"
         f"_train{train_accuracy:.4f}"
         f"_val{val_accuracy:.4f}{output_path.suffix}"
     )
@@ -266,12 +280,24 @@ def train_content_classifier(
     source_train_dataset = LmdbContentDataset(
         data_dir / "train", max_writers=max_writers
     )
-    validation_dataset = LmdbContentDataset(data_dir / "test")
-    validation_writer_ids = list(validation_dataset.writer_ids)
+    test_dataset = LmdbContentDataset(data_dir / "test")
+    validation_indices, target_train_indices = split_content_test_indices(
+        test_dataset.labels,
+        test_dataset.sample_writers,
+        test_dataset.writer_ids,
+        test_dataset.num_classes,
+    )
+    validation_dataset = Subset(test_dataset, validation_indices)
+    target_train_dataset = Subset(test_dataset, target_train_indices)
+    train_dataset = ConcatDataset(
+        [source_train_dataset, target_train_dataset]
+    )
+    validation_writer_ids = list(test_dataset.writer_ids)
     print(
         "Content split: "
         f"source_train={len(source_train_dataset)} "
-        "target_train=0 "
+        f"target_train={len(target_train_dataset)} "
+        f"train_total={len(train_dataset)} "
         f"validation={len(validation_dataset)} "
         f"validation_writers={validation_writer_ids}",
         flush=True,
@@ -284,7 +310,7 @@ def train_content_classifier(
         persistent_workers=workers > 0,
     )
     train_loader = DataLoader(
-        source_train_dataset, shuffle=True, **common
+        train_dataset, shuffle=True, **common
     )
     validation_loader = DataLoader(
         validation_dataset, shuffle=False, **common
@@ -384,7 +410,12 @@ def train_content_classifier(
             "train_accuracy": train_accuracy,
             "val_accuracy": validation_accuracy,
             "validation_writer_ids": validation_writer_ids,
-            "validation_scope": "full_test_set",
+            "validation_scope": "ten_writers_per_class",
+            "validation_samples_per_class": VALIDATION_SAMPLES_PER_CLASS,
+            "validation_samples": len(validation_dataset),
+            "source_train_samples": len(source_train_dataset),
+            "target_train_samples": len(target_train_dataset),
+            "validation_split_seed": VALIDATION_SPLIT_SEED,
             "split_seed": seed,
         }
         if validation_accuracy > best_accuracy:
@@ -400,6 +431,7 @@ def train_content_classifier(
             print(
                 f"saved best checkpoint: {checkpoint_path}", flush=True
             )
+
     return best_accuracy
 
 

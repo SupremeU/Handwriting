@@ -225,6 +225,11 @@ def _checkpoint_metadata(path):
             "epoch",
             "train_accuracy",
             "val_accuracy",
+            "validation_scope",
+            "validation_samples_per_class",
+            "validation_samples",
+            "source_train_samples",
+            "target_train_samples",
             "validation_writer_ids",
         )
         if key in state
@@ -276,9 +281,9 @@ def main():
         "test_dir": str(args.test_dir.resolve()),
         "device": str(device),
         "note": (
-            "The current Score training protocol uses most target-test "
-            "samples for training; full-test accuracy is not a strictly "
-            "held-out generalization metric."
+            "Content full-test accuracy includes target images used for "
+            "training and checkpoint selection. The fixed 37550-image "
+            "validation split is held out from training."
         ),
     }
 

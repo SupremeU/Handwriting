@@ -8,13 +8,18 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset, IterableDataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset, IterableDataset, Subset
 from torchvision import transforms
 from tqdm import tqdm
 
 from metrics.generated_grid import (
     GeneratedImageGrid,
     gb2312_level1_characters,
+)
+from metrics.content_split import (
+    VALIDATION_SAMPLES_PER_CLASS,
+    VALIDATION_SPLIT_SEED,
+    split_content_test_indices,
 )
 from models.image_classifier import Content_Cls
 
@@ -35,18 +40,19 @@ IMAGE_TRANSFORM = transforms.Compose(
 
 def _resolve_checkpoint_path(path):
     path = Path(path)
-    candidates = []
-    pattern = (
-        f"{path.stem}_{BACKBONE_NAME}_train*_val*{path.suffix}"
-    )
-    for candidate in path.parent.glob(pattern):
-        try:
-            val_accuracy = float(candidate.stem.rsplit("_val", 1)[1])
-        except (IndexError, ValueError):
-            continue
-        candidates.append((val_accuracy, candidate))
-    if candidates:
-        return max(candidates, key=lambda item: item[0])[1]
+    for pattern in (
+        f"{path.stem}_{BACKBONE_NAME}_val10_train*_val*{path.suffix}",
+        f"{path.stem}_{BACKBONE_NAME}_train*_val*{path.suffix}",
+    ):
+        candidates = []
+        for candidate in path.parent.glob(pattern):
+            try:
+                val_accuracy = float(candidate.stem.rsplit("_val", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            candidates.append((val_accuracy, candidate))
+        if candidates:
+            return max(candidates, key=lambda item: item[0])[1]
     return path
 
 
@@ -184,7 +190,7 @@ def _build_lr_scheduler(optimizer, epochs):
 
 def _scored_checkpoint_path(output_path, train_accuracy, val_accuracy):
     return output_path.with_name(
-        f"{output_path.stem}_{BACKBONE_NAME}"
+        f"{output_path.stem}_{BACKBONE_NAME}_val10"
         f"_train{train_accuracy:.4f}"
         f"_val{val_accuracy:.4f}{output_path.suffix}"
     )
@@ -426,16 +432,27 @@ def train_content_classifier(
         raise ValueError(
             "validation_dir is required to select the best checkpoint"
         )
-    validation_dataset = ContentImageDataset(validation_dir)
-    validation_writer_ids = list(validation_dataset.writer_ids)
+    test_dataset = ContentImageDataset(validation_dir)
+    validation_indices, target_train_indices = split_content_test_indices(
+        test_dataset.labels,
+        test_dataset.sample_writers,
+        test_dataset.writer_ids,
+        test_dataset.num_classes,
+    )
+    validation_dataset = Subset(test_dataset, validation_indices)
+    target_train_dataset = Subset(test_dataset, target_train_indices)
+    train_dataset = ConcatDataset(
+        [source_train_dataset, target_train_dataset]
+    )
+    validation_writer_ids = list(test_dataset.writer_ids)
     common = dict(
         batch_size=batch_size,
         num_workers=workers,
         pin_memory=pin_memory,
         persistent_workers=workers > 0,
     )
-    source_train_loader = DataLoader(
-        source_train_dataset,
+    train_loader = DataLoader(
+        train_dataset,
         shuffle=True,
         **common,
     )
@@ -447,7 +464,8 @@ def train_content_classifier(
     print(
         "Content split: "
         f"source_train={len(source_train_dataset)} "
-        "target_train=0 "
+        f"target_train={len(target_train_dataset)} "
+        f"train_total={len(train_dataset)} "
         f"validation={len(validation_dataset)} "
         f"validation_writers={validation_writer_ids}",
         flush=True,
@@ -479,8 +497,8 @@ def train_content_classifier(
         total = 0
         total_loss = 0.0
         progress = tqdm(
-            source_train_loader,
-            total=len(source_train_loader),
+            train_loader,
+            total=len(train_loader),
             desc=f"Content {epoch + 1}/{epochs}",
             unit="batch",
             dynamic_ncols=True,
@@ -547,7 +565,12 @@ def train_content_classifier(
             "train_accuracy": train_accuracy,
             "val_accuracy": validation_accuracy,
             "validation_writer_ids": validation_writer_ids,
-            "validation_scope": "full_test_set",
+            "validation_scope": "ten_writers_per_class",
+            "validation_samples_per_class": VALIDATION_SAMPLES_PER_CLASS,
+            "validation_samples": len(validation_dataset),
+            "source_train_samples": len(source_train_dataset),
+            "target_train_samples": len(target_train_dataset),
+            "validation_split_seed": VALIDATION_SPLIT_SEED,
             "split_seed": seed,
         }
         if validation_accuracy > best_accuracy:
