@@ -17,7 +17,9 @@ offline/style_output/
 offline/vae_output/
 
 # Local datasets and third-party references
-math/formula_dataset/
+math/formula_dataset/*
+!math/formula_dataset/read_dataset.py
+math/vae_output*/
 math/metrics/benchmarks/
 math/metrics/weights/
 offline/offline_data/

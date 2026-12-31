@@ -102,9 +102,12 @@ class AutoencoderKL(ModelMixin, ConfigMixin):
         self.tile_latent_min_size = int(sample_size / (2 ** (len(self.config.block_out_channels) - 1)))
         self.tile_overlap_factor = 0.25
 
-    def _set_gradient_checkpointing(self, module, value=False):
-        if isinstance(module, (Encoder, Decoder)):
-            module.gradient_checkpointing = value
+    def _set_gradient_checkpointing(self, enable=False, gradient_checkpointing_func=None):
+        for module in self.modules():
+            if isinstance(module, (Encoder, Decoder)):
+                module.gradient_checkpointing = enable
+                if gradient_checkpointing_func is not None:
+                    module._gradient_checkpointing_func = gradient_checkpointing_func
 
     def enable_tiling(self, use_tiling: bool = True):
         r"""

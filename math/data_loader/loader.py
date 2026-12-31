@@ -33,10 +33,13 @@ def load_dataset_vocab():
 
 
 class LGDataset(Dataset):
-    """Load formulas with at most 25 symbols from the 512-image dataset."""
+    """Load formulas with at most 25 symbols at the configured image size."""
 
     def __init__(self, training=True, load_images=True):
         self.dataset_dir = _dataset_dir()
+        self.image_size = cfg.data_loader.image_size
+        if self.image_size not in (512, 1024):
+            raise ValueError("data_loader.image_size must be 512 or 1024")
         self.load_images = load_images
         self.vocab = load_dataset_vocab()
         self.node_types = self.vocab["object_name_to_idx"]
@@ -95,7 +98,7 @@ class LGDataset(Dataset):
 
         lg = reader.read_member(sample_id, "lg").decode("utf-8")
         if self.load_images:
-            image_bytes = reader.read_member(sample_id, "image_512")
+            image_bytes = reader.read_member(sample_id, f"image_{self.image_size}")
             with Image.open(io.BytesIO(image_bytes)) as image:
                 image = self.image_transforms(image.convert("RGB"))
         else:

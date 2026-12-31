@@ -58,10 +58,19 @@ cfg = AttrDict(
         epochs=10,
         lr=0.0001,
         checkpoint_interval=10000,
+        gradient_accumulation_steps=1,
+        gradient_checkpointing=False,
+        precision="fp32",
+        foreground_weight=0.0,
+        kl_weight=0.000001,
+        val_batch_size=2,
+        val_batches=8,
+        max_steps=0,
     ),
     data_loader=AttrDict(
         num_workers=4,
         data_dir=str(PROJECT_DIR / "formula_dataset"),
+        image_size=512,
     ),
 )
 
