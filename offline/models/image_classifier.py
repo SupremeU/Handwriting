@@ -1,14 +1,17 @@
-import torch
 from torch import nn
-from torchvision import models
+from torchvision.models.swin_transformer import SwinTransformer
 
 from .style_encoder import MultiScaleFormer
 
 
-CONTENT_BACKBONE_NAME = "resnet50"
+CONTENT_BACKBONE_NAME = "swin_tiny_p2w4_bn"
 STYLE_BACKBONE_NAME = "multiscaleformer_style"
-CONTENT_FEATURE_DIM = 512
-RESNET_FEATURE_DIM = 2048
+CONTENT_EMBED_DIM = 96
+CONTENT_FEATURE_DIM = CONTENT_EMBED_DIM * 8
+CONTENT_PATCH_SIZE = (2, 2)
+CONTENT_WINDOW_SIZE = (4, 4)
+CONTENT_DEPTHS = (2, 2, 6, 2)
+CONTENT_HEADS = (3, 6, 12, 24)
 STYLE_FEATURE_DIM = 512
 
 
@@ -33,119 +36,65 @@ def _build_multiscaleformer(in_channels):
 
 
 class Content_TR(nn.Module):
-    """ResNet50 spatial features followed by a Transformer encoder."""
+    """Swin-Tiny features adapted to 64x64 character images."""
 
     def __init__(
         self,
-        d_model=CONTENT_FEATURE_DIM,
-        nhead=8,
-        num_encoder_layers=3,
-        dim_feedforward=2048,
-        dropout=0.1,
         in_channels=3,
         backbone_name=CONTENT_BACKBONE_NAME,
         pretrained_backbone=False,
-        **_,
     ):
         super().__init__()
         if backbone_name != CONTENT_BACKBONE_NAME:
             raise ValueError(f"Unsupported backbone {backbone_name!r}")
         if pretrained_backbone:
             raise ValueError("The score encoder is trained from scratch")
-        backbone = models.resnet50(weights=None)
-        if in_channels == 3:
-            input_conv = backbone.conv1
-        else:
-            input_conv = nn.Conv2d(
-                in_channels,
-                64,
-                kernel_size=7,
-                stride=2,
-                padding=3,
-                bias=False,
-            )
-        backbone_layers = list(backbone.children())[1:-2]
-        backbone_layers[2] = nn.Identity()
-        self.feature_encoder = nn.Sequential(
-            input_conv,
-            *backbone_layers,
+        self.feature_encoder = SwinTransformer(
+            patch_size=list(CONTENT_PATCH_SIZE),
+            embed_dim=CONTENT_EMBED_DIM,
+            depths=list(CONTENT_DEPTHS),
+            num_heads=list(CONTENT_HEADS),
+            window_size=list(CONTENT_WINDOW_SIZE),
+            stochastic_depth_prob=0.1,
+            num_classes=1,
         )
-        self.projection = nn.Linear(RESNET_FEATURE_DIM, d_model)
-        self.position = nn.Embedding(512, d_model)
-        self.position_dropout = nn.Dropout(dropout)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=nhead,
-            dim_feedforward=dim_feedforward,
-            dropout=dropout,
-            activation="relu",
-            norm_first=True,
-            batch_first=False,
+        self.feature_encoder.features[0][0] = nn.Conv2d(
+            in_channels,
+            CONTENT_EMBED_DIM,
+            kernel_size=CONTENT_PATCH_SIZE,
+            stride=CONTENT_PATCH_SIZE,
         )
-        self.encoder = nn.TransformerEncoder(
-            encoder_layer,
-            num_layers=num_encoder_layers,
-            norm=nn.LayerNorm(d_model),
-            enable_nested_tensor=False,
-        )
-        self.num_features = d_model
+        self.feature_encoder.head = nn.Identity()
+        self.num_features = CONTENT_FEATURE_DIM
 
     def forward(self, x):
-        x = self.feature_encoder(x)
-        x = x.flatten(2).permute(2, 0, 1)
-        x = self.projection(x)
-        positions = torch.arange(x.size(0), device=x.device)
-        x = self.position_dropout(
-            x + self.position(positions).unsqueeze(1)
-        )
-        return self.encoder(x)
+        return self.feature_encoder(x)
 
 
 class Content_Cls(nn.Module):
     def __init__(
         self,
-        d_model=CONTENT_FEATURE_DIM,
-        nhead=8,
-        num_encoder_layers=3,
         num_classes=3755,
         in_channels=3,
         backbone_name=CONTENT_BACKBONE_NAME,
         pretrained_backbone=False,
-        **kwargs,
     ):
         super().__init__()
         self.backbone_name = backbone_name
         self.feature_ext = Content_TR(
-            d_model=d_model,
-            nhead=nhead,
-            num_encoder_layers=num_encoder_layers,
             in_channels=in_channels,
             backbone_name=backbone_name,
             pretrained_backbone=pretrained_backbone,
-            **kwargs,
         )
+        self.feature_norm = nn.BatchNorm1d(self.feature_ext.num_features)
         self.cls_head = nn.Linear(
             self.feature_ext.num_features, num_classes
         )
-        self._reset_non_backbone_parameters()
-
-    def _reset_non_backbone_parameters(self):
-        modules = [
-            self.feature_ext.encoder,
-            self.feature_ext.position,
-            self.cls_head,
-        ]
-        if isinstance(self.feature_ext.projection, nn.Linear):
-            modules.append(self.feature_ext.projection)
-        for module in modules:
-            for parameter in module.parameters():
-                if parameter.dim() > 1:
-                    nn.init.xavier_uniform_(parameter)
-        if self.cls_head.bias is not None:
-            nn.init.zeros_(self.cls_head.bias)
+        nn.init.xavier_uniform_(self.cls_head.weight)
+        nn.init.zeros_(self.cls_head.bias)
 
     def encode(self, x):
-        return self.feature_ext(x).mean(dim=0)
+        return self.feature_norm(self.feature_ext(x))
 
     def forward_with_features(self, x):
         features = self.encode(x)

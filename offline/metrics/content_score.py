@@ -43,11 +43,20 @@ OFFLINE_DIR = Path(__file__).resolve().parents[1]
 if str(OFFLINE_DIR) not in sys.path:
     sys.path.insert(0, str(OFFLINE_DIR))
 
-from models.image_classifier import Content_Cls
+from models.image_classifier import (
+    CONTENT_BACKBONE_NAME,
+    CONTENT_DEPTHS,
+    CONTENT_EMBED_DIM,
+    CONTENT_FEATURE_DIM,
+    CONTENT_HEADS,
+    CONTENT_PATCH_SIZE,
+    CONTENT_WINDOW_SIZE,
+    Content_Cls,
+)
 
 
 IMAGE_SIZE = 64
-BACKBONE_NAME = "resnet50"
+BACKBONE_NAME = CONTENT_BACKBONE_NAME
 WEIGHT_DECAY = 1e-4
 LABEL_SMOOTHING = 0.0
 IMAGE_TRANSFORM = transforms.Compose(
@@ -262,13 +271,15 @@ def train_content_classifier(
     *,
     epochs=100,
     batch_size=128,
-    learning_rate=3e-4,
+    learning_rate=1e-4,
     workers=8,
     seed=1001,
     device=None,
     max_writers=None,
     pretrained_backbone=False,
 ):
+    if batch_size < 2:
+        raise ValueError("Content Score with BatchNorm requires batch_size >= 2")
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
@@ -292,6 +303,11 @@ def train_content_classifier(
     train_dataset = ConcatDataset(
         [source_train_dataset, target_train_dataset]
     )
+    if len(train_dataset) % batch_size == 1:
+        raise ValueError(
+            "The final train batch would contain one image; "
+            "choose a different batch_size for BatchNorm"
+        )
     validation_writer_ids = list(test_dataset.writer_ids)
     print(
         "Content split: "
@@ -395,13 +411,16 @@ def train_content_classifier(
             "in_channels": 3,
             "backbone": BACKBONE_NAME,
             "image_size": IMAGE_SIZE,
-            "resnet_feature_dim": 2048,
-            "feature_dim": 512,
-            "transformer_layers": 3,
-            "transformer_heads": 8,
-            "dropout": 0.1,
+            "swin_patch_size": CONTENT_PATCH_SIZE,
+            "swin_window_size": CONTENT_WINDOW_SIZE,
+            "swin_embed_dim": CONTENT_EMBED_DIM,
+            "swin_depths": CONTENT_DEPTHS,
+            "swin_heads": CONTENT_HEADS,
+            "feature_dim": CONTENT_FEATURE_DIM,
+            "feature_norm": "batchnorm1d",
             "pretrained_backbone": False,
             "warmup_steps": 0,
+            "learning_rate": learning_rate,
             "weight_decay": WEIGHT_DECAY,
             "weight_decay_scope": "all_parameters",
             "scheduler_interval": "epoch",
@@ -502,7 +521,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--seed", type=int, default=1001)
     parser.add_argument("--max-writers", type=int, default=None)
