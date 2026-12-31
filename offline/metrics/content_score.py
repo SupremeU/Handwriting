@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import ConcatDataset, DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import transforms
 from tqdm import tqdm
 
@@ -86,13 +86,16 @@ def _resolve_checkpoint_path(path):
     return path
 
 
-def _read_lmdb_image(env, key):
+def _read_lmdb_images(env, keys):
     with env.begin() as transaction:
-        value = transaction.get(key.encode("utf-8"))
-    if value is None:
-        raise KeyError(f"Missing LMDB key: {key}")
-    with Image.open(io.BytesIO(value)) as image:
-        return IMAGE_TRANSFORM(image.convert("RGB"))
+        values = [transaction.get(key.encode("utf-8")) for key in keys]
+    images = []
+    for key, value in zip(keys, values):
+        if value is None:
+            raise KeyError(f"Missing LMDB key: {key}")
+        with Image.open(io.BytesIO(value)) as image:
+            images.append(IMAGE_TRANSFORM(image.convert("RGB")))
+    return images
 
 
 def _load_checkpoint(model, path):
@@ -226,13 +229,76 @@ class LmdbContentDataset(Dataset):
         return len(self.sample_chars)
 
     def __getitem__(self, index):
-        writer = self.writer_ids[self.sample_writers[index]]
-        character_id = int(self.sample_chars[index])
-        character = self.characters[character_id]
-        image = _read_lmdb_image(
-            self._get_env(), f"{writer}_{character}"
-        )
-        return image, character_id
+        return self.__getitems__([index])[0]
+
+    def __getitems__(self, indices):
+        labels = [int(self.sample_chars[index]) for index in indices]
+        keys = [
+            f"{self.writer_ids[self.sample_writers[index]]}_"
+            f"{self.characters[label]}"
+            for index, label in zip(indices, labels)
+        ]
+        images = _read_lmdb_images(self._get_env(), keys)
+        return list(zip(images, labels))
+
+
+class _CombinedContentDataset(Dataset):
+    """Keep batched LMDB reads when mixing source and target samples."""
+
+    def __init__(self, source, target):
+        self.source = source
+        self.target = target
+        self.source_length = len(source)
+
+    def __len__(self):
+        return self.source_length + len(self.target)
+
+    def _check_index(self, index):
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        return index
+
+    def __getitem__(self, index):
+        index = self._check_index(index)
+        if index < self.source_length:
+            return self.source[index]
+        return self.target[index - self.source_length]
+
+    def __getitems__(self, indices):
+        indices = [self._check_index(index) for index in indices]
+        results = [None] * len(indices)
+        for dataset, items in (
+            (
+                self.source,
+                [
+                    (position, index)
+                    for position, index in enumerate(indices)
+                    if index < self.source_length
+                ],
+            ),
+            (
+                self.target,
+                [
+                    (position, index - self.source_length)
+                    for position, index in enumerate(indices)
+                    if index >= self.source_length
+                ],
+            ),
+        ):
+            if not items:
+                continue
+            sample_indices = [index for _, index in items]
+            get_batch = getattr(dataset, "__getitems__", None)
+            samples = (
+                get_batch(sample_indices)
+                if callable(get_batch)
+                else [dataset[index] for index in sample_indices]
+            )
+            for (position, _), sample in zip(items, samples):
+                results[position] = sample
+        return results
 
 
 def _build_lr_scheduler(optimizer, epochs):
@@ -300,8 +366,8 @@ def train_content_classifier(
     )
     validation_dataset = Subset(test_dataset, validation_indices)
     target_train_dataset = Subset(test_dataset, target_train_indices)
-    train_dataset = ConcatDataset(
-        [source_train_dataset, target_train_dataset]
+    train_dataset = _CombinedContentDataset(
+        source_train_dataset, target_train_dataset
     )
     if len(train_dataset) % batch_size == 1:
         raise ValueError(
@@ -325,6 +391,8 @@ def train_content_classifier(
         pin_memory=device.type == "cuda",
         persistent_workers=workers > 0,
     )
+    if workers > 0:
+        common["prefetch_factor"] = 4
     train_loader = DataLoader(
         train_dataset, shuffle=True, **common
     )
@@ -355,9 +423,9 @@ def train_content_classifier(
 
     for epoch in range(epochs):
         model.train()
-        correct = 0
+        correct = torch.zeros((), device=device, dtype=torch.int64)
         total = 0
-        total_loss = 0.0
+        total_loss = torch.zeros((), device=device)
         progress = tqdm(
             train_loader,
             total=len(train_loader),
@@ -365,7 +433,7 @@ def train_content_classifier(
             unit="batch",
             dynamic_ncols=True,
         )
-        for images, labels in progress:
+        for batch_index, (images, labels) in enumerate(progress, 1):
             images = images.to(device, non_blocking=True)
             labels = labels.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
@@ -383,24 +451,25 @@ def train_content_classifier(
             loss.backward()
             optimizer.step()
 
-            total_loss += loss.item() * labels.numel()
+            total_loss += loss.detach() * labels.numel()
             correct += (
                 logits.argmax(dim=1) == labels
-            ).sum().item()
+            ).sum()
             total += labels.numel()
-            progress.set_postfix(
-                loss=f"{loss.item():.4f}",
-                acc=f"{correct / max(total, 1):.4f}",
-                lr=f"{optimizer.param_groups[0]['lr']:.2e}",
-            )
+            if batch_index % 25 == 0 or batch_index == len(train_loader):
+                progress.set_postfix(
+                    loss=f"{loss.item():.4f}",
+                    acc=f"{correct.item() / max(total, 1):.4f}",
+                    lr=f"{optimizer.param_groups[0]['lr']:.2e}",
+                )
         scheduler.step()
-        train_accuracy = correct / max(total, 1)
+        train_accuracy = correct.item() / max(total, 1)
         validation_accuracy = evaluate_content_score(
             model, validation_loader, device
         )
         print(
             f"epoch={epoch + 1} "
-            f"loss={total_loss / max(total, 1):.4f} "
+            f"loss={total_loss.item() / max(total, 1):.4f} "
             f"train_acc={train_accuracy:.4f} "
             f"val_acc={validation_accuracy}",
             flush=True,
