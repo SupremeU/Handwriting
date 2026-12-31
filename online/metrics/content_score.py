@@ -21,20 +21,11 @@ from metrics.content_split import (
     VALIDATION_SPLIT_SEED,
     split_content_test_indices,
 )
-from models.image_classifier import (
-    CONTENT_BACKBONE_NAME,
-    CONTENT_DEPTHS,
-    CONTENT_EMBED_DIM,
-    CONTENT_FEATURE_DIM,
-    CONTENT_HEADS,
-    CONTENT_PATCH_SIZE,
-    CONTENT_WINDOW_SIZE,
-    Content_Cls,
-)
+from models.image_classifier import Content_Cls
 
 
 IMAGE_SIZE = 64
-BACKBONE_NAME = CONTENT_BACKBONE_NAME
+BACKBONE_NAME = "resnet50"
 WEIGHT_DECAY = 1e-4
 LABEL_SMOOTHING = 0.0
 ONLINE_DIR = Path(__file__).resolve().parents[1]
@@ -559,12 +550,11 @@ def train_content_classifier(
             "in_channels": 1,
             "backbone": BACKBONE_NAME,
             "image_size": IMAGE_SIZE,
-            "swin_patch_size": CONTENT_PATCH_SIZE,
-            "swin_window_size": CONTENT_WINDOW_SIZE,
-            "swin_embed_dim": CONTENT_EMBED_DIM,
-            "swin_depths": CONTENT_DEPTHS,
-            "swin_heads": CONTENT_HEADS,
-            "feature_dim": CONTENT_FEATURE_DIM,
+            "resnet_feature_dim": 2048,
+            "feature_dim": 512,
+            "transformer_layers": 3,
+            "transformer_heads": 8,
+            "dropout": 0.1,
             "pretrained_backbone": False,
             "warmup_steps": 0,
             "weight_decay": WEIGHT_DECAY,
