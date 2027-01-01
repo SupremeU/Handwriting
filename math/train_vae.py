@@ -6,6 +6,7 @@ import argparse
 from contextlib import nullcontext
 import io
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -13,7 +14,9 @@ import zlib
 
 from PIL import Image
 import torch
-from torch import optim
+import torch.distributed as dist
+from torch import nn, optim
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset, Sampler
 from torchvision import transforms
 from tqdm import tqdm
@@ -112,25 +115,49 @@ class VAEImageDataset(Dataset):
 
 
 class EpochSampler(Sampler[int]):
-    """Deterministic shuffle with an efficient mid-epoch resume offset."""
+    """Shard shuffled full batches across ranks without repeating samples."""
 
-    def __init__(self, dataset: Dataset, seed: int):
+    def __init__(self, dataset: Dataset, seed: int, batch_size: int = 1,
+                 rank: int = 0, world_size: int = 1):
         self.dataset = dataset
         self.seed = seed
+        self.batch_size = batch_size
+        self.rank = rank
+        self.world_size = world_size
+        self.num_batches = len(dataset) // (batch_size * world_size)
         self.epoch = 0
-        self.start_index = 0
+        self.start_batch = 0
 
-    def set_epoch(self, epoch: int, start_index: int = 0):
+    def set_epoch(self, epoch: int, start_batch: int = 0):
+        if not 0 <= start_batch <= self.num_batches:
+            raise ValueError("start_batch must be within the epoch")
         self.epoch = epoch
-        self.start_index = start_index
+        self.start_batch = start_batch
 
     def __iter__(self):
         generator = torch.Generator().manual_seed(self.seed + self.epoch)
-        order = torch.randperm(len(self.dataset), generator=generator).tolist()
-        return iter(order[self.start_index:])
+        usable = self.num_batches * self.world_size * self.batch_size
+        order = torch.randperm(len(self.dataset), generator=generator)[:usable]
+        batches = order.view(self.num_batches, self.world_size, self.batch_size)
+        return iter(batches[self.start_batch:, self.rank].reshape(-1).tolist())
 
     def __len__(self):
-        return len(self.dataset) - self.start_index
+        return (self.num_batches - self.start_batch) * self.batch_size
+
+
+class VAETrainingModel(nn.Module):
+    """Keep the VAE and learned loss parameter in one DDP forward pass."""
+
+    def __init__(self, vae: AutoencoderKL, loss_fn: AutoencoderLoss):
+        super().__init__()
+        self.vae = vae
+        self.loss_fn = loss_fn
+
+    def forward(self, images):
+        posterior = self.vae.encode(images).latent_dist
+        latent = posterior.sample()
+        reconstructions = self.vae.decode(latent).sample
+        return self.loss_fn(images, latent, reconstructions, posterior)
 
 
 def load_vae(config_path: str, device: torch.device) -> AutoencoderKL:
@@ -150,7 +177,7 @@ def autocast_context(device: torch.device, precision: str):
 
 
 def save_checkpoint(path, vae, loss_fn, optimizer, scaler, epoch, batch_offset, step,
-                    image_size, batch_size, accumulation):
+                    image_size, batch_size, accumulation, world_size, rng_states):
     checkpoint = {
         "model": vae.state_dict(),
         "loss": loss_fn.state_dict(),
@@ -162,8 +189,10 @@ def save_checkpoint(path, vae, loss_fn, optimizer, scaler, epoch, batch_offset, 
         "image_size": image_size,
         "batch_size": batch_size,
         "gradient_accumulation_steps": accumulation,
-        "torch_rng_state": torch.get_rng_state(),
-        "cuda_rng_states": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+        "world_size": world_size,
+        "rng_states": rng_states,
+        "torch_rng_state": rng_states[0]["torch"],
+        "cuda_rng_states": ([rng_states[0]["cuda"]] if rng_states[0]["cuda"] is not None else []),
     }
     temporary = path.with_suffix(path.suffix + ".tmp")
     torch.save(checkpoint, temporary)
@@ -219,19 +248,35 @@ def main(opt):
         raise ValueError("VAE validation sizes must be positive and max_steps non-negative")
     if cfg.data_loader.image_size not in (512, 1024):
         raise ValueError("data_loader.image_size must be 512 or 1024")
-    fix_seed(cfg.train.seed)
+    distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
+        device = torch.device("cuda", local_rank)
+    else:
+        device = torch.device("cpu")
+    if distributed:
+        dist.init_process_group(backend="nccl" if device.type == "cuda" else "gloo")
+    rank = dist.get_rank() if distributed else 0
+    world_size = dist.get_world_size() if distributed else 1
+    fix_seed(cfg.train.seed + rank)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda" and options["precision"] == "bf16" and not torch.cuda.is_bf16_supported():
         raise RuntimeError("This GPU does not support bf16; set vae.precision to fp16")
     if device.type == "cpu" and options["precision"] != "fp32":
-        print("CUDA unavailable; using fp32 on CPU")
+        if rank == 0:
+            print("CUDA unavailable; using fp32 on CPU")
         options["precision"] = "fp32"
     dataset_dir = Path(cfg.data_loader.data_dir)
     train_ids, val_ids = split_sample_ids(dataset_dir)
     train_dataset = VAEImageDataset(dataset_dir, train_ids, cfg.data_loader.image_size)
-    val_dataset = VAEImageDataset(dataset_dir, val_ids, cfg.data_loader.image_size)
-    sampler = EpochSampler(train_dataset, cfg.train.seed)
+    val_dataset = (
+        VAEImageDataset(dataset_dir, val_ids, cfg.data_loader.image_size)
+        if rank == 0 else None
+    )
+    sampler = EpochSampler(
+        train_dataset, cfg.train.seed, options["batch_size"], rank, world_size
+    )
     train_loader = DataLoader(
         train_dataset,
         batch_size=options["batch_size"],
@@ -240,15 +285,18 @@ def main(opt):
         num_workers=options["num_workers"],
         pin_memory=device.type == "cuda",
         persistent_workers=options["num_workers"] > 0,
-        generator=torch.Generator().manual_seed(cfg.train.seed),
+        generator=torch.Generator().manual_seed(cfg.train.seed + rank),
     )
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=options["val_batch_size"],
-        shuffle=False,
-        num_workers=0,
-        pin_memory=device.type == "cuda",
-        generator=torch.Generator().manual_seed(cfg.train.seed + 1),
+    val_loader = (
+        DataLoader(
+            val_dataset,
+            batch_size=options["val_batch_size"],
+            shuffle=False,
+            num_workers=0,
+            pin_memory=device.type == "cuda",
+            generator=torch.Generator().manual_seed(cfg.train.seed + 1),
+        )
+        if rank == 0 else None
     )
 
     vae = load_vae(options["config"], device)
@@ -266,7 +314,9 @@ def main(opt):
     )
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and options["precision"] == "fp16")
 
-    total_batches = len(train_dataset) // options["batch_size"]
+    total_batches = sampler.num_batches
+    if total_batches == 0:
+        raise ValueError("VAE training dataset has fewer images than one global batch")
     accumulation = options["gradient_accumulation_steps"]
     start_epoch = 0
     start_batch = 0
@@ -275,98 +325,180 @@ def main(opt):
         checkpoint = torch.load(opt.resume, map_location="cpu", weights_only=True)
         if checkpoint.get("image_size", cfg.data_loader.image_size) != cfg.data_loader.image_size:
             raise ValueError("Checkpoint image size differs from the current dataset image size")
-        if checkpoint.get("batch_size", options["batch_size"]) != options["batch_size"]:
+        saved_batch_size = checkpoint.get("batch_size", options["batch_size"])
+        if saved_batch_size != options["batch_size"]:
             raise ValueError("Checkpoint batch size differs from the current setting")
         if checkpoint.get("gradient_accumulation_steps", accumulation) != accumulation:
             raise ValueError("Checkpoint gradient accumulation setting differs from the current setting")
+        saved_world_size = checkpoint.get("world_size", 1)
         vae.load_state_dict(checkpoint["model"])
         if "loss" in checkpoint:
             loss_fn.load_state_dict(checkpoint["loss"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         if "scaler" in checkpoint:
             scaler.load_state_dict(checkpoint["scaler"])
-        if "torch_rng_state" in checkpoint:
-            torch.set_rng_state(checkpoint["torch_rng_state"])
-        if device.type == "cuda" and checkpoint.get("cuda_rng_states"):
-            torch.cuda.set_rng_state_all(checkpoint["cuda_rng_states"])
+        saved_states = checkpoint.get("rng_states")
+        if saved_states is not None and rank < len(saved_states):
+            state = saved_states[rank]
+            torch.set_rng_state(state["torch"])
+            if device.type == "cuda" and state["cuda"] is not None:
+                torch.cuda.set_rng_state(state["cuda"], device=device)
+        elif rank == 0:
+            if "torch_rng_state" in checkpoint:
+                torch.set_rng_state(checkpoint["torch_rng_state"])
+            if device.type == "cuda" and checkpoint.get("cuda_rng_states"):
+                torch.cuda.set_rng_state(checkpoint["cuda_rng_states"][0], device=device)
         start_epoch = checkpoint.get("epoch", 0)
-        start_batch = checkpoint.get("batch_offset", total_batches)
+        saved_total_batches = len(train_dataset) // (saved_batch_size * saved_world_size)
+        saved_batch_offset = checkpoint.get("batch_offset", saved_total_batches)
         global_step = checkpoint.get("step", 0)
-        if start_batch >= total_batches:
+        if saved_batch_offset >= saved_total_batches:
             start_epoch += 1
-            start_batch = 0
-        elif start_batch % accumulation:
-            raise ValueError("Checkpoint batch offset is not an optimizer-step boundary")
+        else:
+            processed_images = saved_batch_offset * saved_batch_size * saved_world_size
+            global_batch = options["batch_size"] * world_size
+            start_batch = math.ceil(processed_images / global_batch)
+            start_batch = math.ceil(start_batch / accumulation) * accumulation
+            if start_batch >= total_batches:
+                start_epoch += 1
+                start_batch = 0
+            elif rank == 0 and saved_world_size != world_size:
+                skipped = start_batch * global_batch - processed_images
+                print(
+                    f"Resuming with {saved_world_size}->{world_size} GPUs; "
+                    f"skipping {skipped} images to align the next global batch",
+                    flush=True,
+                )
+
+    training_model = VAETrainingModel(vae, loss_fn)
+    if distributed:
+        training_model = DDP(
+            training_model,
+            device_ids=[local_rank] if device.type == "cuda" else None,
+            output_device=local_rank if device.type == "cuda" else None,
+            broadcast_buffers=False,
+        )
 
     output_dir = Path(options["output_dir"])
     if not output_dir.is_absolute():
         output_dir = PROJECT_ROOT / output_dir
     model_dir = output_dir / "model"
     sample_dir = output_dir / "sample"
-    model_dir.mkdir(parents=True, exist_ok=True)
-    sample_dir.mkdir(parents=True, exist_ok=True)
-    print(
-        f"Device={device} precision={options['precision']} image={cfg.data_loader.image_size} "
-        f"latent={cfg.data_loader.image_size // factor}x{cfg.data_loader.image_size // factor} "
-        f"train={len(train_dataset)} val={len(val_dataset)} "
-        f"batch={options['batch_size']} accumulation={accumulation} "
-        f"VAE parameters={sum(p.numel() for p in vae.parameters()):,}",
-        flush=True,
-    )
+    if rank == 0:
+        model_dir.mkdir(parents=True, exist_ok=True)
+        sample_dir.mkdir(parents=True, exist_ok=True)
+        print(
+            f"GPUs={world_size} device={device} precision={options['precision']} "
+            f"image={cfg.data_loader.image_size} "
+            f"latent={cfg.data_loader.image_size // factor}x{cfg.data_loader.image_size // factor} "
+            f"train={len(train_dataset)} val={len(val_dataset)} "
+            f"batch_per_gpu={options['batch_size']} accumulation={accumulation} "
+            f"effective_batch={options['batch_size'] * world_size * accumulation} "
+            f"VAE parameters={sum(p.numel() for p in vae.parameters()):,}",
+            flush=True,
+        )
+    if distributed:
+        dist.barrier()
 
     def checkpoint_and_validate(epoch, batch_offset):
-        path = model_dir / f"{global_step}-ckpt.pt"
-        save_checkpoint(path, vae, loss_fn, optimizer, scaler, epoch, batch_offset,
-                        global_step, cfg.data_loader.image_size, options["batch_size"], accumulation)
-        val_loss = validate(vae, loss_fn, val_loader, device, options["precision"],
-                            sample_dir, epoch, global_step, options["val_batches"])
-        print(f"step={global_step} epoch={epoch + 1} val_loss={val_loss:.5f} checkpoint={path}", flush=True)
+        local_state = {
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+        }
+        rng_states = [None] * world_size
+        if distributed:
+            dist.all_gather_object(rng_states, local_state)
+        else:
+            rng_states[0] = local_state
+        if rank == 0:
+            path = model_dir / f"{global_step}-ckpt.pt"
+            save_checkpoint(
+                path, vae, loss_fn, optimizer, scaler, epoch, batch_offset,
+                global_step, cfg.data_loader.image_size, options["batch_size"],
+                accumulation, world_size, rng_states,
+            )
+            val_loss = validate(
+                vae, loss_fn, val_loader, device, options["precision"],
+                sample_dir, epoch, global_step, options["val_batches"],
+            )
+            print(
+                f"step={global_step} epoch={epoch + 1} "
+                f"val_loss={val_loss:.5f} checkpoint={path}",
+                flush=True,
+            )
+        if distributed:
+            dist.barrier()
 
     try:
         if options["max_steps"] > 0 and global_step >= options["max_steps"]:
-            print(f"Checkpoint already reached max_steps={options['max_steps']}")
+            if rank == 0:
+                print(f"Checkpoint already reached max_steps={options['max_steps']}")
             return
         for epoch in range(start_epoch, options["epochs"]):
-            vae.train()
+            training_model.train()
             batch_start = start_batch if epoch == start_epoch else 0
-            sampler.set_epoch(epoch, batch_start * options["batch_size"])
-            pbar = tqdm(enumerate(train_loader, start=batch_start),
-                        total=total_batches, initial=batch_start,
-                        desc=f"VAE {epoch + 1}/{options['epochs']}", dynamic_ncols=True)
-            total_loss = 0.0
+            sampler.set_epoch(epoch, batch_start)
+            batches = enumerate(train_loader, start=batch_start)
+            pbar = (
+                tqdm(
+                    batches, total=total_batches, initial=batch_start,
+                    desc=f"VAE {epoch + 1}/{options['epochs']}", dynamic_ncols=True,
+                )
+                if rank == 0 else batches
+            )
+            total_loss = torch.zeros((), device=device)
             processed = 0
             for batch_index, (images, _) in pbar:
                 images = images.to(device, non_blocking=True)
                 if batch_index % accumulation == 0:
                     optimizer.zero_grad(set_to_none=True)
                 group_size = min(accumulation, total_batches - (batch_index // accumulation) * accumulation)
-                with autocast_context(device, options["precision"]):
-                    posterior = vae.encode(images).latent_dist
-                    z = posterior.sample()
-                    reconstructions = vae.decode(z).sample
-                    loss = loss_fn(images, z, reconstructions, posterior)
-                scaler.scale(loss / group_size).backward()
-                total_loss += loss.detach().item()
+                should_step = (batch_index + 1) % accumulation == 0 or batch_index + 1 == total_batches
+                sync_context = (
+                    training_model.no_sync() if distributed and not should_step
+                    else nullcontext()
+                )
+                with sync_context:
+                    with autocast_context(device, options["precision"]):
+                        loss = training_model(images)
+                    scaler.scale(loss / group_size).backward()
+                total_loss += loss.detach()
                 processed += 1
-                if (batch_index + 1) % accumulation != 0 and batch_index + 1 < total_batches:
+                if not should_step:
                     continue
                 scaler.step(optimizer)
                 scaler.update()
                 global_step += 1
-                pbar.set_postfix(loss=f"{total_loss / processed:.4f}", step=global_step)
+                if rank == 0 and global_step % 20 == 0:
+                    pbar.set_postfix(loss=f"{(total_loss / processed).item():.4f}", step=global_step)
                 saved = options["checkpoint_interval"] > 0 and global_step % options["checkpoint_interval"] == 0
                 if saved:
                     checkpoint_and_validate(epoch, batch_index + 1)
                 if options["max_steps"] > 0 and global_step >= options["max_steps"]:
                     if not saved:
                         checkpoint_and_validate(epoch, batch_index + 1)
-                    pbar.close()
+                    if rank == 0:
+                        pbar.close()
                     return
+            if rank == 0:
+                pbar.close()
+            epoch_stats = torch.stack((total_loss, total_loss.new_tensor(processed)))
+            if distributed:
+                dist.all_reduce(epoch_stats, op=dist.ReduceOp.SUM)
+            if rank == 0:
+                print(
+                    f"epoch={epoch + 1} train_loss="
+                    f"{(epoch_stats[0] / epoch_stats[1]).item():.5f}",
+                    flush=True,
+                )
             if options["checkpoint_interval"] <= 0 or global_step % options["checkpoint_interval"]:
                 checkpoint_and_validate(epoch, total_batches)
     finally:
         train_dataset.close()
-        val_dataset.close()
+        if val_dataset is not None:
+            val_dataset.close()
+        if distributed:
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
