@@ -70,7 +70,7 @@ cfg = AttrDict(
     data_loader=AttrDict(
         num_workers=4,
         data_dir=str(PROJECT_DIR / "formula_dataset"),
-        image_size=512,
+        image_size=1024,
     ),
 )
 

@@ -17,6 +17,9 @@ from formula_dataset.read_dataset import FormulaDataset
 from parse_config import cfg
 
 
+VALIDATION_MAX_SYMBOLS = 25
+
+
 def _dataset_dir():
     return Path(cfg.data_loader.data_dir)
 
@@ -33,7 +36,7 @@ def load_dataset_vocab():
 
 
 class LGDataset(Dataset):
-    """Load formulas with at most 25 symbols at the configured image size."""
+    """Load formulas with at most 40 symbols at the configured image size."""
 
     def __init__(self, training=True, load_images=True):
         self.dataset_dir = _dataset_dir()
@@ -44,7 +47,7 @@ class LGDataset(Dataset):
         self.vocab = load_dataset_vocab()
         self.node_types = self.vocab["object_name_to_idx"]
         self.edge_types = self.vocab["pred_name_to_idx"]
-        self.max_objects_per_image = 25
+        self.max_objects_per_image = 40
 
         self.image_transforms = transforms.Compose(
             [
@@ -54,24 +57,31 @@ class LGDataset(Dataset):
         )
 
         with _open_index(self.dataset_dir) as db:
-            sample_ids = [
-                row[0]
-                for row in db.execute(
+            rows = list(
+                db.execute(
                     """
-                    SELECT sample_id
+                    SELECT sample_id, symbol_count
                     FROM samples
-                    WHERE symbol_count <= 25 AND has_matrix = 0
+                    WHERE symbol_count <= ? AND has_matrix = 0
                     ORDER BY rowid
-                    """
+                    """,
+                    (self.max_objects_per_image,),
                 )
-            ]
+            )
+        sample_ids = [sample_id for sample_id, _ in rows]
 
         # The packed dataset has no official split. Select exactly 10,000
-        # validation samples with a stable hash.
+        # validation samples with a stable hash. Keep the original <=25 pool
+        # so the validation IDs and VAE holdout do not change.
         if training is not None:
+            validation_pool = [
+                sample_id
+                for sample_id, symbol_count in rows
+                if symbol_count <= VALIDATION_MAX_SYMBOLS
+            ]
             validation_ids = set(
                 sorted(
-                    sample_ids,
+                    validation_pool,
                     key=lambda sample_id: (
                         zlib.crc32(sample_id.encode(), 1001),
                         sample_id,
