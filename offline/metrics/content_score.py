@@ -1,4 +1,5 @@
 import argparse
+import inspect
 import io
 import os
 import pickle
@@ -406,10 +407,17 @@ def train_content_classifier(
         backbone_name=BACKBONE_NAME,
         pretrained_backbone=pretrained_backbone,
     ).to(device)
+    if device.type == "cuda":
+        model = model.to(memory_format=torch.channels_last)
+    use_fused_adamw = (
+        device.type == "cuda"
+        and "fused" in inspect.signature(torch.optim.AdamW).parameters
+    )
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=learning_rate,
         weight_decay=WEIGHT_DECAY,
+        **({"fused": True} if use_fused_adamw else {}),
     )
     scheduler = _build_lr_scheduler(optimizer, epochs)
     use_amp = (
@@ -434,7 +442,15 @@ def train_content_classifier(
             dynamic_ncols=True,
         )
         for batch_index, (images, labels) in enumerate(progress, 1):
-            images = images.to(device, non_blocking=True)
+            images = images.to(
+                device,
+                non_blocking=True,
+                memory_format=(
+                    torch.channels_last
+                    if device.type == "cuda"
+                    else torch.preserve_format
+                ),
+            )
             labels = labels.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(
@@ -492,6 +508,8 @@ def train_content_classifier(
             "learning_rate": learning_rate,
             "weight_decay": WEIGHT_DECAY,
             "weight_decay_scope": "all_parameters",
+            "fused_adamw": use_fused_adamw,
+            "channels_last": device.type == "cuda",
             "scheduler_interval": "epoch",
             "label_smoothing": LABEL_SMOOTHING,
             "epoch": epoch + 1,
