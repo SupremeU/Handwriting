@@ -8,9 +8,8 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from data_loader.loader import LGDataset, lg_collate_fn
-from models.diffusion import Diffusion
 from parse_config import assert_and_infer_cfg, cfg, cfg_from_file
-from train import build_model
+from train import build_model, build_process, check_checkpoint_compatibility
 from utils.logger import create_logger, set_log
 from utils.util import fix_seed, save_images
 
@@ -66,14 +65,11 @@ def main(options):
     checkpoint = torch.load(
         options.checkpoint, map_location="cpu", weights_only=True
     )
+    check_checkpoint_compatibility(checkpoint)
     model.load_state_dict(checkpoint["model"], strict=True)
     model.eval()
 
-    diffusion = Diffusion(
-        device,
-        noise_offset=cfg.model.noise_offset,
-        prediction_type=cfg.model.prediction_type,
-    )
+    process = build_process(device)
     use_bf16 = cfg.train.precision == "bf16"
 
     batches = islice(loader, num_batches)
@@ -91,7 +87,7 @@ def main(options):
         with torch.autocast(
             "cuda", dtype=torch.bfloat16, enabled=use_bf16
         ):
-            predictions = diffusion.sample(
+            predictions = process.sample(
                 model,
                 torch.randn_like(images),
                 boxes,
@@ -115,7 +111,7 @@ def main(options):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cfg", dest="cfg_file", default="configs/IAM64_scratch.yml")
+    parser.add_argument("--cfg", dest="cfg_file", default="configs/FlowMatching.yml")
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument(
         "--split",

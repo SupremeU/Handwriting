@@ -7,7 +7,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 
 from data_loader.loader import LGDataset, lg_collate_fn, load_dataset_vocab
-from models.diffusion import Diffusion
+from models.flow_matching import FlowMatching
 from models.unet import UNetModel
 from parse_config import assert_and_infer_cfg, cfg, cfg_from_file
 from trainer.trainer import Trainer
@@ -29,6 +29,29 @@ def build_model():
         num_classes=len(vocab["object_idx_to_name"]),
         gradient_checkpointing=cfg.model.gradient_checkpointing,
     )
+
+
+def build_process(device):
+    return FlowMatching(device)
+
+
+def check_checkpoint_compatibility(checkpoint):
+    saved_objective = checkpoint.get("prediction_type")
+    if saved_objective != "flow_matching":
+        raise ValueError(
+            "Checkpoint is not a flow matching model: "
+            f"prediction_type={saved_objective!r}"
+        )
+    if checkpoint.get("flow_convention") != FlowMatching.checkpoint_convention:
+        raise ValueError(
+            "Checkpoint flow convention differs from the current implementation"
+        )
+    saved_image_size = checkpoint.get("image_size")
+    if saved_image_size is not None and saved_image_size != cfg.data_loader.image_size:
+        raise ValueError(
+            "Checkpoint image size differs from the current config: "
+            f"{saved_image_size} != {cfg.data_loader.image_size}"
+        )
 
 
 def make_loader(training, batch_size):
@@ -58,6 +81,7 @@ def make_loader(training, batch_size):
 
 def load_training_state(checkpoint_path, model, optimizer, loader_length):
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    check_checkpoint_compatibility(checkpoint)
     model.load_state_dict(checkpoint["model"], strict=True)
     optimizer.load_state_dict(checkpoint["optimizer"])
 
@@ -169,14 +193,10 @@ def main(options):
         "Model parameters: %s",
         f"{sum(parameter.numel() for parameter in model.parameters()):,}",
     )
-    logger.info("Prediction type: %s", cfg.model.prediction_type)
+    logger.info("Training objective: flow matching (%s)", FlowMatching.checkpoint_convention)
 
     trainer = Trainer(
-        diffusion=Diffusion(
-            device,
-            noise_offset=cfg.model.noise_offset,
-            prediction_type=cfg.model.prediction_type,
-        ),
+        process=build_process(device),
         model=model,
         optimizer=optimizer,
         train_loader=train_loader,
@@ -197,6 +217,6 @@ def main(options):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cfg", dest="cfg_file", default="configs/IAM64_scratch.yml")
+    parser.add_argument("--cfg", dest="cfg_file", default="configs/FlowMatching.yml")
     parser.add_argument("--resume", default="")
     main(parser.parse_args())

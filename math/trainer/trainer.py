@@ -14,7 +14,7 @@ from utils.util import save_images
 class Trainer:
     def __init__(
         self,
-        diffusion,
+        process,
         model,
         optimizer,
         train_loader,
@@ -27,7 +27,7 @@ class Trainer:
         batch_offset=0,
         global_step=0,
     ):
-        self.diffusion = diffusion
+        self.process = process
         self.model = model
         self.optimizer = optimizer
         self.train_loader = train_loader
@@ -49,15 +49,15 @@ class Trainer:
         classes = meta["obj_class"].to(self.device, non_blocking=True)
         valid = meta["is_valid_obj"].to(self.device, non_blocking=True)
 
-        timesteps = self.diffusion.sample_timesteps(images.shape[0])
-        noisy_images, noise = self.diffusion.noise_images(images, timesteps)
+        timesteps = self.process.sample_timesteps(images.shape[0])
+        noisy_images, noise = self.process.noise_images(images, timesteps)
         with torch.autocast(
             "cuda", dtype=torch.bfloat16, enabled=self.use_bf16
         ):
             prediction = self.model(
                 noisy_images, timesteps, boxes, classes, valid
             )
-            target = self.diffusion.training_target(
+            target = self.process.training_target(
                 images, noise, timesteps
             )
             loss = F.mse_loss(prediction, target)
@@ -84,6 +84,9 @@ class Trainer:
             "gradient_accumulation_steps": (
                 cfg.train.gradient_accumulation_steps
             ),
+            "prediction_type": "flow_matching",
+            "flow_convention": self.process.checkpoint_convention,
+            "image_size": cfg.data_loader.image_size,
         }
         checkpoint_path = os.path.join(self.model_dir, "latest.pt")
         temporary_path = checkpoint_path + ".tmp"
@@ -119,7 +122,7 @@ class Trainer:
             with torch.autocast(
                 "cuda", dtype=torch.bfloat16, enabled=self.use_bf16
             ):
-                samples = self.diffusion.sample(
+                samples = self.process.sample(
                     model,
                     torch.randn_like(images),
                     boxes,

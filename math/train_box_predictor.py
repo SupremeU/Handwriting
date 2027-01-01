@@ -159,5 +159,5 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cfg", default="configs/IAM64_scratch.yml")
+    parser.add_argument("--cfg", default="configs/FlowMatching.yml")
     main(parser.parse_args())
