@@ -371,7 +371,7 @@ def main(opt):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cfg", dest="cfg_file", default="configs/VAE1024.yml")
+    parser.add_argument("--cfg", dest="cfg_file", default="configs/VAE.yml")
     parser.add_argument("--resume", default="", help="VAE checkpoint to resume")
     parser.add_argument("--max-steps", type=int, default=None, help="Override vae.max_steps")
     main(parser.parse_args())
