@@ -2,8 +2,8 @@ train:
   seed: 1001
 
 vae:
-  config: vae/VAE_1024_4x.json
-  output_dir: vae_output_1024_4x
+  config: vae/VAE_1024.json
+  output_dir: vae_output_1024
   batch_size: 1
   epochs: 10
   lr: 0.0001

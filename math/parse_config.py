@@ -50,8 +50,8 @@ cfg = AttrDict(
         validation_sampling_steps=28,
     ),
     vae=AttrDict(
-        config="vae/VAE_64x768.json",
-        output_dir="vae_output",
+        config="vae/VAE_1024.json",
+        output_dir="vae_output_1024",
         batch_size=2,
         epochs=10,
         lr=0.0001,
