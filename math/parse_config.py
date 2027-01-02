@@ -60,6 +60,7 @@ cfg = AttrDict(
         gradient_checkpointing=False,
         precision="fp32",
         foreground_weight=0.0,
+        background_weight=0.0,
         kl_weight=0.000001,
         val_batch_size=2,
         val_batches=8,

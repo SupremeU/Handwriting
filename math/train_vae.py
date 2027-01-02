@@ -45,6 +45,7 @@ def get_vae_options():
         "gradient_checkpointing": vae_cfg.gradient_checkpointing,
         "precision": vae_cfg.precision,
         "foreground_weight": vae_cfg.foreground_weight,
+        "background_weight": vae_cfg.background_weight,
         "kl_weight": vae_cfg.kl_weight,
         "val_batch_size": vae_cfg.val_batch_size,
         "val_batches": vae_cfg.val_batches,
@@ -205,6 +206,8 @@ def validate(vae, loss_fn, loader, device, precision, sample_dir, epoch, step, m
     total = 0.0
     count = 0
     previews = 0
+    white_error_total = 0.0
+    white_channel_count = 0.0
     for batch_number, (images, names) in enumerate(loader):
         images = images.to(device, non_blocking=True)
         with autocast_context(device, precision):
@@ -214,6 +217,11 @@ def validate(vae, loss_fn, loader, device, precision, sample_dir, epoch, step, m
             loss = loss_fn(images, z, reconstructions, posterior)
         total += loss.item() * len(images)
         count += len(images)
+        white = images.float().mean(dim=1, keepdim=True) >= 0.98
+        white_error_total += (
+            (reconstructions.float() - images.float()).abs() * white
+        ).sum().item()
+        white_channel_count += white.sum().item() * images.shape[1]
         if previews < 4:
             pred = (reconstructions.float() / 2 + 0.5).clamp(0, 1)
             gt = (images.float() / 2 + 0.5).clamp(0, 1)
@@ -229,7 +237,8 @@ def validate(vae, loss_fn, loader, device, precision, sample_dir, epoch, step, m
         if batch_number + 1 >= max_batches:
             break
     vae.train()
-    return total / count
+    white_mae_px = 127.5 * white_error_total / max(white_channel_count, 1.0)
+    return total / count, white_mae_px
 
 
 def main(opt):
@@ -308,6 +317,7 @@ def main(opt):
     loss_fn = AutoencoderLoss(
         kl_weight=options["kl_weight"],
         foreground_weight=options["foreground_weight"],
+        background_weight=options["background_weight"],
     ).to(device)
     optimizer = optim.AdamW(
         list(vae.parameters()) + list(loss_fn.parameters()), lr=options["lr"]
@@ -394,6 +404,8 @@ def main(opt):
             f"train={len(train_dataset)} val={len(val_dataset)} "
             f"batch_per_gpu={options['batch_size']} accumulation={accumulation} "
             f"effective_batch={options['batch_size'] * world_size * accumulation} "
+            f"foreground_weight={options['foreground_weight']} "
+            f"background_weight={options['background_weight']} "
             f"VAE parameters={sum(p.numel() for p in vae.parameters()):,}",
             flush=True,
         )
@@ -417,13 +429,14 @@ def main(opt):
                 global_step, cfg.data_loader.image_size, options["batch_size"],
                 accumulation, world_size, rng_states,
             )
-            val_loss = validate(
+            val_loss, white_mae_px = validate(
                 vae, loss_fn, val_loader, device, options["precision"],
                 sample_dir, epoch, global_step, options["val_batches"],
             )
             print(
                 f"step={global_step} epoch={epoch + 1} "
-                f"val_loss={val_loss:.5f} checkpoint={path}",
+                f"val_loss={val_loss:.5f} val_white_mae_px={white_mae_px:.2f} "
+                f"checkpoint={path}",
                 flush=True,
             )
         if distributed:
