@@ -95,7 +95,27 @@ def _read_lmdb_images(env, keys):
         if value is None:
             raise KeyError(f"Missing LMDB key: {key}")
         with Image.open(io.BytesIO(value)) as image:
-            images.append(IMAGE_TRANSFORM(image.convert("RGB")))
+            if image.size != (IMAGE_SIZE, IMAGE_SIZE):
+                raise ValueError(f"Expected {IMAGE_SIZE}x{IMAGE_SIZE} for {key}, got {image.size}")
+            images.append(torch.from_numpy(np.array(image.convert("L"), dtype=np.uint8, copy=True)))
+    return images
+
+
+def _prepare_content_batch(images, device, *, channels_last=False):
+    if images.dtype == torch.uint8:
+        if images.ndim != 3:
+            raise ValueError(f"Expected a batch of grayscale images, got {images.shape}")
+        # Decode and transfer one uint8 channel per image. The score model still
+        # receives the same three normalized channels as before.
+        images = images.to(device, non_blocking=True)
+        images = images.unsqueeze(1).float().div_(127.5).sub_(1.0)
+        images = images.expand(-1, 3, -1, -1)
+    else:
+        images = images.to(device, non_blocking=True)
+        if images.ndim == 3:
+            images = images.unsqueeze(0)
+    if channels_last:
+        images = images.contiguous(memory_format=torch.channels_last)
     return images
 
 
@@ -166,9 +186,9 @@ def evaluate_content_score(model, data_loader, device=None):
     metric = ContentScore()
     try:
         for images, labels in data_loader:
-            images = images.to(device)
-            if images.ndim == 3:
-                images = images.unsqueeze(0)
+            images = _prepare_content_batch(
+                images, device, channels_last=device.type == "cuda"
+            )
             metric.update(model(images), labels.to(device))
     finally:
         model.train(was_training)
@@ -442,14 +462,8 @@ def train_content_classifier(
             dynamic_ncols=True,
         )
         for batch_index, (images, labels) in enumerate(progress, 1):
-            images = images.to(
-                device,
-                non_blocking=True,
-                memory_format=(
-                    torch.channels_last
-                    if device.type == "cuda"
-                    else torch.preserve_format
-                ),
+            images = _prepare_content_batch(
+                images, device, channels_last=device.type == "cuda"
             )
             labels = labels.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
