@@ -17,17 +17,6 @@ transform_data = transforms.Compose([
     transforms.ToTensor(),
     transforms.Normalize(mean = (0.5), std = (0.5))
 ])
-
-
-def _open_generated_lmdb(path):
-    import lmdb
-
-    return lmdb.open(
-        path, max_readers=64, readonly=True, lock=False,
-        readahead=False, meminit=False,
-    )
-
-
 class ScriptDataset(Dataset):
     def __init__(self, training=True):
         self.training = training
@@ -398,54 +387,34 @@ class EnglishDataset(Dataset):
 """
 class Online_Dataset(Dataset):
     def __init__(self, data_path):
+        import lmdb
+
         lmdb_path = os.path.join(data_path, 'test')
         print("loading characters from", lmdb_path)
         if not os.path.exists(lmdb_path):
             raise IOError("input the correct lmdb path")
 
         self.char_dict = pickle.load(open(os.path.join(data_path, 'character_dict.pkl'), 'rb'))
-        self.lmdb_path = lmdb_path
-        self.lmdb = None
-        self.lmdb_pid = None
-        env = _open_generated_lmdb(lmdb_path)
-        with env.begin(write=False) as txn:
+        self.lmdb = lmdb.open(lmdb_path, max_readers=8, readonly=True, lock=False, readahead=False, meminit=False)
+
+        with self.lmdb.begin(write=False) as txn:
             self.num_sample = int(txn.get('num_sample'.encode('utf-8')).decode())
             self.indexes = list(range(0, self.num_sample))
-        env.close()
-
-    def _get_lmdb(self):
-        pid = os.getpid()
-        if self.lmdb is None or self.lmdb_pid != pid:
-            if self.lmdb is not None:
-                self.lmdb.close()
-            self.lmdb = _open_generated_lmdb(self.lmdb_path)
-            self.lmdb_pid = pid
-        return self.lmdb
 
     def __getitem__(self, index):
-        return self.__getitems__([index])[0]
-
-    def __getitems__(self, indices):
-        with self._get_lmdb().begin(write=False) as txn:
-            values = [txn.get(str(index).encode('utf-8')) for index in indices]
-        samples = []
-        for index, value in zip(indices, values):
-            if value is None:
-                raise KeyError(f"Missing online LMDB sample: {index}")
-            data = pickle.loads(value)
+        with self.lmdb.begin(write=False) as txn:
+            data = pickle.loads(txn.get(str(index).encode('utf-8')))
             character_id, coords, writer_id, coords_gt = data['character_id'], \
                 data['coordinates'], data['writer_id'], data['coords_gt']
-            try:
-                coords, coords_gt = corrds2xys(coords), corrds2xys(coords_gt)
-            except Exception:
-                print('Error in character format conversion')
-                samples.append(self[index + 1])
-                continue
-            samples.append({'coords': torch.Tensor(coords),
-                            'character_id': torch.Tensor([character_id]),
-                            'writer_id': torch.Tensor([writer_id]),
-                            'coords_gt': torch.Tensor(coords_gt)})
-        return samples
+        try:
+            coords, coords_gt = corrds2xys(coords), corrds2xys(coords_gt)
+        except:
+            print('Error in character format conversion')
+            return self[index+1]
+        return {'coords': torch.Tensor(coords),
+                'character_id': torch.Tensor([character_id]),
+                'writer_id': torch.Tensor([writer_id]),
+                'coords_gt': torch.Tensor(coords_gt)}
 
     def __len__(self):
         return len(self.indexes)
@@ -560,6 +529,8 @@ class test_offline_Style_Dataset(Dataset):
 """
 class Online_Gen_Dataset(Dataset):
     def __init__(self, data_path='lmdb', is_train=True):
+        import lmdb
+
         self.is_train = is_train
         if is_train:
             lmdb_path = os.path.join(data_path, 'train')
@@ -570,15 +541,12 @@ class Online_Gen_Dataset(Dataset):
             raise NotImplementedError
         
         self.char_dict = pickle.load(open(os.path.join(data_path, 'character_dict.pkl'), 'rb'))
-        self.lmdb_path = lmdb_path
-        self.lmdb = None
-        self.lmdb_pid = None
+        self.lmdb = lmdb.open(lmdb_path, max_readers=8, readonly=True, lock=False, readahead=False, meminit=False)
         self.max_len = -1 
         self.alphabet = '' 
         self.cat_xy_grid = True
 
-        env = _open_generated_lmdb(lmdb_path)
-        with env.begin(write=False) as txn:
+        with self.lmdb.begin(write=False) as txn:
             self.num_sample = int(txn.get('num_sample'.encode('utf-8')).decode())
             if len(self.alphabet) <= 0:
                 self.indexes = list(range(0, self.num_sample))
@@ -592,52 +560,33 @@ class Online_Gen_Dataset(Dataset):
                     tag_char = self.char_dict[character_id]
                     if tag_char in self.alphabet:
                         self.indexes.append(i)
-        env.close()
-
-    def _get_lmdb(self):
-        pid = os.getpid()
-        if self.lmdb is None or self.lmdb_pid != pid:
-            if self.lmdb is not None:
-                self.lmdb.close()
-            self.lmdb = _open_generated_lmdb(self.lmdb_path)
-            self.lmdb_pid = pid
-        return self.lmdb
 
     def __getitem__(self, index):
-        return self.__getitems__([index])[0]
+        if self.is_train:
+            index = index % (len(self))
+        index = self.indexes[index]
 
-    def __getitems__(self, indices):
-        actual_indices = [
-            self.indexes[index % len(self) if self.is_train else index]
-            for index in indices
-        ]
-        with self._get_lmdb().begin(write=False) as txn:
-            values = [txn.get(str(index).encode('utf-8')) for index in actual_indices]
-        samples = []
-        for index, value in zip(actual_indices, values):
-            if value is None:
-                raise KeyError(f"Missing online LMDB sample: {index}")
-            data = pickle.loads(value)
+        with self.lmdb.begin(write=False) as txn:
+            data = pickle.loads(txn.get(str(index).encode('utf-8')))
             character_id, coords, writer_id = data['character_id'], data['coordinates'], data['writer_id']
-            if self.is_train and self.max_len > 0:
-                l_seq = sum([len(l)//2 for l in coords])
-                if l_seq > self.max_len:
-                    print('skip {},{}'.format(index, self.char_dict[character_id]))
-                    samples.append(self[index + 1])
-                    continue
-            try:
-                coords = corrds2xys(coords)
-            except Exception:
-                print('error')
-                samples.append(self[index + 1])
-                continue
-            if coords is None:
-                samples.append(self[index + 1])
-                continue
-            samples.append({'coords': torch.Tensor(coords),
-                            'character_id': torch.Tensor([character_id]),
-                            'writer_id': torch.Tensor([writer_id])})
-        return samples
+        if self.is_train and self.max_len > 0:
+            l_seq = sum([len(l)//2 for l in coords])
+            if l_seq > self.max_len:
+                print('skip {},{}'.format(index, self.char_dict[character_id]))
+                return self[index+1] 
+        try:
+            coords = corrds2xys(coords) 
+        except:
+            print('error')
+            return self[index+1]
+
+        if coords is None:
+            return self[index+1]
+        else:
+            pass
+        return {'coords': torch.Tensor(coords),
+                'character_id': torch.Tensor([character_id]),
+                'writer_id': torch.Tensor([writer_id])}
 
     def __len__(self):
         return len(self.indexes)
