@@ -1,16 +1,14 @@
 import random
-import io
 import json
 import pickle
+import os
 from pathlib import Path
 
-import numpy as np
 import torch
-from PIL import Image
 from torch.utils.data import Dataset
-from torchvision import transforms
 
 from parse_config import cfg
+from data_loader.lmdb_image import read_gray_images
 
 class ScriptDataset(Dataset):
     def __init__(self, training=True):
@@ -32,30 +30,23 @@ class ScriptDataset(Dataset):
         with (self.mdb_path / 'component_to_chars.json').open('r', encoding='utf-8') as f:
             self.component_to_chars = json.load(f)
 
-        self.nonorm_transform = transforms.Compose([
-            transforms.ToTensor()
-        ])
-
-        self.transforms = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
-        ])
         self.env = None
-        self.samples = []
-
-        import lmdb
-
-        with lmdb.open(str(self.img_path), readonly=True, lock=False) as tmp_env:
-            with tmp_env.begin() as txn:
-                cursor = txn.cursor()
-                for key, _ in cursor:
-                    self.samples.append(key.decode('utf-8'))
+        self.env_pid = None
+        self.samples = sorted(
+            f"{writer}_{character}"
+            for writer, characters in self.writer_index.items()
+            for character in characters
+        )
 
         random.shuffle(self.samples)
-    def __getitem__(self, index):
-        if self.env is None:
+
+    def _get_env(self):
+        pid = os.getpid()
+        if self.env is None or self.env_pid != pid:
             import lmdb
 
+            if self.env is not None:
+                self.env.close()
             self.env = lmdb.open(
                 str(self.img_path),
                 readonly=True,
@@ -63,14 +54,11 @@ class ScriptDataset(Dataset):
                 readahead=False,
                 meminit=False
             )
-        key_str = self.samples[index]
-        key = key_str.encode('utf-8')
-        with self.env.begin() as txn:
-            value = txn.get(key)
+            self.env_pid = pid
+        return self.env
 
-        img = Image.open(io.BytesIO(value)).convert('RGB')
-        target_img = self.transforms(img)
-        nonorm_target_image = self.nonorm_transform(img)
+    def __getitem__(self, index):
+        key_str = self.samples[index]
         writer, char = key_str.split("_")
         components = self.components[char]
         samples = [self.component_to_chars[c] for c in components]
@@ -98,18 +86,17 @@ class ScriptDataset(Dataset):
             filtered.add(k)
 
         style_char = list(filtered)
-        img_tensors = []
-        with self.env.begin() as txn:
-            for c in style_char:
-                key = f"{writer}_{c}".encode('utf-8')
-                value = txn.get(key)
-
-                im = Image.open(io.BytesIO(value)).convert('L')
-                np_img = np.array(im).astype(np.float32) / 255.0
-                tensor = torch.from_numpy(np_img).unsqueeze(0)
-                img_tensors.append(tensor)
-
-        style_img = torch.stack(img_tensors, dim=0)
+        gray_images = read_gray_images(
+            self._get_env(),
+            [key_str] + [f"{writer}_{c}" for c in style_char],
+        )
+        target_gray = gray_images[0].float().div_(255.0)
+        nonorm_target_image = target_gray.unsqueeze(0).expand(3, -1, -1)
+        target_img = nonorm_target_image.mul(2.0).sub_(1.0)
+        style_img = torch.stack([
+            image.float().div_(255.0).unsqueeze(0)
+            for image in gray_images[1:]
+        ])
         return {
             'target_img': target_img,        
             'target_char': char,          
@@ -194,14 +181,8 @@ class EvaluationGridDataset(Dataset):
             rng.shuffle(available)
             self.style_orders[writer_id] = available
 
-        self.transforms = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize(
-                (0.5, 0.5, 0.5), (0.5, 0.5, 0.5)
-            ),
-        ])
-        self.nonorm_transform = transforms.ToTensor()
         self.env = None
+        self.env_pid = None
         self._cached_writer_id = None
         self._cached_style_inputs = {}
 
@@ -209,9 +190,12 @@ class EvaluationGridDataset(Dataset):
         return len(self.writer_ids) * len(self.all_character)
 
     def _get_env(self):
-        if self.env is None:
+        pid = os.getpid()
+        if self.env is None or self.env_pid != pid:
             import lmdb
 
+            if self.env is not None:
+                self.env.close()
             self.env = lmdb.open(
                 str(self.img_path),
                 readonly=True,
@@ -219,16 +203,13 @@ class EvaluationGridDataset(Dataset):
                 readahead=False,
                 meminit=False,
             )
+            self.env_pid = pid
         return self.env
 
     def _read_image(self, writer_id, character):
-        key = f"{writer_id}_{character}".encode("utf-8")
-        with self._get_env().begin() as transaction:
-            value = transaction.get(key)
-        if value is None:
-            return None
-        with Image.open(io.BytesIO(value)) as image:
-            return image.convert("RGB")
+        return read_gray_images(
+            self._get_env(), [f"{writer_id}_{character}"], allow_missing=True
+        )[0]
 
     def _style_inputs(self, writer_id, character):
         if writer_id != self._cached_writer_id:
@@ -244,11 +225,14 @@ class EvaluationGridDataset(Dataset):
             for candidate in self.style_orders[writer_id]
             if candidate != character
         ][: self.num_sample]
-        style_images = []
-        for style_character in style_characters:
-            image = self._read_image(writer_id, style_character)
-            gray = np.asarray(image.convert("L"), dtype=np.float32) / 255.0
-            style_images.append(torch.from_numpy(gray).unsqueeze(0))
+        gray_images = read_gray_images(
+            self._get_env(),
+            [f"{writer_id}_{style_character}" for style_character in style_characters],
+        )
+        style_images = [
+            image.float().div_(255.0).unsqueeze(0)
+            for image in gray_images
+        ]
         result = torch.stack(style_images), style_characters
         self._cached_style_inputs[cache_key] = result
         return result
@@ -268,8 +252,9 @@ class EvaluationGridDataset(Dataset):
             normalized_target = None
             nonorm_target = None
         else:
-            normalized_target = self.transforms(target_image)
-            nonorm_target = self.nonorm_transform(target_image)
+            target_gray = target_image.float().div_(255.0)
+            nonorm_target = target_gray.unsqueeze(0).expand(3, -1, -1)
+            normalized_target = nonorm_target.mul(2.0).sub_(1.0)
 
         return {
             "target_img": normalized_target,

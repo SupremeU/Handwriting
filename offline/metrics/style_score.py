@@ -1,4 +1,3 @@
-import io
 import os
 import pickle
 import random
@@ -25,6 +24,7 @@ if str(OFFLINE_DIR) not in sys.path:
     sys.path.insert(0, str(OFFLINE_DIR))
 
 from models.image_classifier import Style_Cls
+from data_loader.lmdb_image import read_gray_images
 
 
 IMAGE_SIZE = 64
@@ -60,13 +60,17 @@ def _resolve_checkpoint_path(path):
     return path
 
 
-def _read_lmdb_image(env, key):
-    with env.begin() as transaction:
-        value = transaction.get(key.encode("utf-8"))
-    if value is None:
-        raise KeyError(f"Missing LMDB key: {key}")
-    with Image.open(io.BytesIO(value)) as image:
-        return IMAGE_TRANSFORM(image.convert("RGB"))
+def _prepare_style_batch(images, device):
+    if images.dtype == torch.uint8:
+        images = images.to(device, non_blocking=True)
+        if images.ndim == 4:
+            images = images.unsqueeze(2).float().div_(127.5).sub_(1.0)
+            return images.expand(-1, -1, 3, -1, -1).contiguous()
+        if images.ndim == 3:
+            images = images.unsqueeze(1).float().div_(127.5).sub_(1.0)
+            return images.expand(-1, 3, -1, -1).contiguous()
+        raise ValueError(f"Expected grayscale images, got {images.shape}")
+    return images.to(device, non_blocking=True)
 
 
 def _load_checkpoint(model, path):
@@ -150,7 +154,7 @@ def evaluate_style_score(model, data_loader, device=None):
     metric = StyleScore()
     try:
         for images, labels in data_loader:
-            images = images.to(device)
+            images = _prepare_style_batch(images, device)
             if images.ndim == 3:
                 images = images.unsqueeze(0)
             if images.ndim == 4:
@@ -193,17 +197,22 @@ class LmdbStyleDataset(Dataset):
         if max_writers is not None:
             items = items[:max_writers]
 
-        self.samples = []
-        self.labels = []
+        self.characters = sorted({character for _, characters in items for character in characters})
+        char_to_index = {character: index for index, character in enumerate(self.characters)}
+        self.writer_ids = [writer for writer, _ in items]
+        self.sample_writers = array("H")
+        self.sample_chars = array("H")
+        self.labels = array("H")
         self.writer_ranges = {}
-        for writer, characters in items:
+        for writer_index, (writer, characters) in enumerate(items):
             label = int(writer)
-            start = len(self.samples)
+            start = len(self.sample_chars)
             for character in characters:
-                self.samples.append((f"{writer}_{character}", label))
+                self.sample_writers.append(writer_index)
+                self.sample_chars.append(char_to_index[character])
                 self.labels.append(label)
-            self.writer_ranges[label] = (start, len(self.samples))
-        if not self.samples:
+            self.writer_ranges[label] = (start, len(self.sample_chars))
+        if not self.sample_chars:
             raise ValueError(f"No images found under {data_dir}")
         self.num_classes = max(self.labels) + 1
         self.env = None
@@ -214,6 +223,8 @@ class LmdbStyleDataset(Dataset):
         if self.env is None or self.env_pid != pid:
             import lmdb
 
+            if self.env is not None:
+                self.env.close()
             self.env = lmdb.open(
                 str(self.data_dir),
                 readonly=True,
@@ -225,11 +236,22 @@ class LmdbStyleDataset(Dataset):
         return self.env
 
     def __len__(self):
-        return len(self.samples)
+        return len(self.sample_chars)
 
     def __getitem__(self, index):
-        key, label = self.samples[index]
-        return _read_lmdb_image(self._get_env(), key), label
+        return self.read_many([index])[0]
+
+    def read_many(self, indices):
+        indices = [int(index) for index in indices]
+        keys = [
+            f"{self.writer_ids[self.sample_writers[index]]}_"
+            f"{self.characters[self.sample_chars[index]]}"
+            for index in indices
+        ]
+        images = read_gray_images(
+            self._get_env(), keys, image_size=IMAGE_SIZE
+        )
+        return list(zip(images, (int(self.labels[index]) for index in indices)))
 
 
 class _GroupedStyleDataset(Dataset):
@@ -283,12 +305,8 @@ class _GroupedStyleDataset(Dataset):
 
     def __getitem__(self, index):
         start = index * self.group_size
-        images = []
-        for member_index in self.member_indices[
-            start : start + self.group_size
-        ]:
-            image, _ = self.dataset[int(member_index)]
-            images.append(image)
+        members = self.member_indices[start : start + self.group_size]
+        images = [image for image, _ in self.dataset.read_many(members)]
         return (
             torch.stack(images),
             torch.tensor(int(self.labels[index]), dtype=torch.long),
@@ -497,7 +515,7 @@ def train_style_classifier(
             dynamic_ncols=True,
         )
         for images, labels in progress:
-            images = images.to(device, non_blocking=True)
+            images = _prepare_style_batch(images, device)
             labels = labels.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
             group_count = images.shape[1]

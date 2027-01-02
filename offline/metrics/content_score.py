@@ -1,13 +1,11 @@
 import argparse
 import inspect
-import io
 import os
 import pickle
 import sys
 from array import array
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -54,6 +52,7 @@ from models.image_classifier import (
     CONTENT_WINDOW_SIZE,
     Content_Cls,
 )
+from data_loader.lmdb_image import read_gray_images
 
 
 IMAGE_SIZE = 64
@@ -85,20 +84,6 @@ def _resolve_checkpoint_path(path):
         if candidates:
             return max(candidates, key=lambda item: item[0])[1]
     return path
-
-
-def _read_lmdb_images(env, keys):
-    with env.begin() as transaction:
-        values = [transaction.get(key.encode("utf-8")) for key in keys]
-    images = []
-    for key, value in zip(keys, values):
-        if value is None:
-            raise KeyError(f"Missing LMDB key: {key}")
-        with Image.open(io.BytesIO(value)) as image:
-            if image.size != (IMAGE_SIZE, IMAGE_SIZE):
-                raise ValueError(f"Expected {IMAGE_SIZE}x{IMAGE_SIZE} for {key}, got {image.size}")
-            images.append(torch.from_numpy(np.array(image.convert("L"), dtype=np.uint8, copy=True)))
-    return images
 
 
 def _prepare_content_batch(images, device, *, channels_last=False):
@@ -236,6 +221,8 @@ class LmdbContentDataset(Dataset):
         if self.env is None or self.env_pid != pid:
             import lmdb
 
+            if self.env is not None:
+                self.env.close()
             self.env = lmdb.open(
                 str(self.data_dir),
                 readonly=True,
@@ -259,7 +246,7 @@ class LmdbContentDataset(Dataset):
             f"{self.characters[label]}"
             for index, label in zip(indices, labels)
         ]
-        images = _read_lmdb_images(self._get_env(), keys)
+        images = read_gray_images(self._get_env(), keys, image_size=IMAGE_SIZE)
         return list(zip(images, labels))
 
 

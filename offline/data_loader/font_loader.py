@@ -1,11 +1,10 @@
 import random
 import os
+import io
 import torch
-import numpy as np
 import pickle
 import json
 import lmdb
-import cv2
 from torch.utils.data import Dataset
 from PIL import Image
 import torchvision.transforms as transforms
@@ -19,7 +18,9 @@ class ScriptDataset(Dataset):
         meta_path = '/data/wjp/Font/standard_meta.pkl'
         component_dir = '/data/wjp/Font/font_im' 
 
-        self.env = lmdb.open(data_dir, readonly=True, lock=False, readahead=False, meminit=False)
+        self.data_dir = data_dir
+        self.env = None
+        self.env_pid = None
         
         with open(meta_path, 'rb') as f:
             self.samples_meta = pickle.load(f)
@@ -54,17 +55,29 @@ class ScriptDataset(Dataset):
         print(f"font_num: {len(writers)}")
         print(f"sample_num: {len(self.samples_meta)}")
 
-    def _load_img_from_lmdb(self, key):
-        with self.env.begin(write=False) as txn:
-            buf = txn.get(key)
-        if buf is None:
-            return None
+    def _get_env(self):
+        pid = os.getpid()
+        if self.env is None or self.env_pid != pid:
+            if self.env is not None:
+                self.env.close()
+            self.env = lmdb.open(
+                self.data_dir, readonly=True, lock=False,
+                readahead=False, meminit=False,
+            )
+            self.env_pid = pid
+        return self.env
 
-        img_bin = np.frombuffer(buf, dtype=np.uint8)
-        img = cv2.imdecode(img_bin, cv2.IMREAD_UNCHANGED)
-        if len(img.shape) == 2:
-            return Image.fromarray(img).convert('L')
-        return Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    def _load_images_from_lmdb(self, keys):
+        with self._get_env().begin(write=False) as txn:
+            buffers = [txn.get(key) for key in keys]
+        images = []
+        for key, buf in zip(keys, buffers):
+            if buf is None:
+                images.append(None)
+                continue
+            with Image.open(io.BytesIO(buf)) as image:
+                images.append(image.copy())
+        return images
 
     def __len__(self):
         return len(self.samples_meta)
@@ -74,10 +87,6 @@ class ScriptDataset(Dataset):
         writer = meta['font']
         char = meta['char']
         target_key = meta['key']
-
-        img = self._load_img_from_lmdb(target_key)
-        target_img = self.target_transforms(img.convert('RGB'))
-        no_norm_img = self.style_transforms(img.convert('RGB'))
 
         components = self.components.get(char, [])
         samples = [self.component_to_chars.get(c, []) for c in components]
@@ -100,11 +109,16 @@ class ScriptDataset(Dataset):
                 replenish = random.sample(remaining, min(needed, len(remaining)))
                 filtered.update(replenish)
 
+        selected_style_chars = list(filtered)[:self.num_sample]
+        keys = [target_key] + [writer_chars_map[c] for c in selected_style_chars]
+        images = self._load_images_from_lmdb(keys)
+        img = images[0]
+        target_img = self.target_transforms(img.convert('RGB'))
+        no_norm_img = self.style_transforms(img.convert('RGB'))
+
         img_tensors = []
         style_char_list = []
-        for c in list(filtered)[:self.num_sample]:
-            s_key = writer_chars_map[c]
-            s_img = self._load_img_from_lmdb(s_key)
+        for c, s_img in zip(selected_style_chars, images[1:]):
             if s_img:
                 im = self.style_transforms(s_img.convert('L'))
                 img_tensors.append(im)
