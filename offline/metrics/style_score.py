@@ -1,3 +1,4 @@
+import io
 import os
 import pickle
 import random
@@ -6,6 +7,7 @@ from array import array
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -24,7 +26,6 @@ if str(OFFLINE_DIR) not in sys.path:
     sys.path.insert(0, str(OFFLINE_DIR))
 
 from models.image_classifier import Style_Cls
-from data_loader.lmdb_image import read_gray_images
 
 
 IMAGE_SIZE = 64
@@ -58,6 +59,21 @@ def _resolve_checkpoint_path(path):
     if candidates:
         return max(candidates, key=lambda item: item[0])[1]
     return path
+
+
+def _read_lmdb_images(env, keys):
+    with env.begin(write=False) as transaction:
+        values = [transaction.get(key.encode("utf-8")) for key in keys]
+    images = []
+    for key, value in zip(keys, values):
+        if value is None:
+            raise KeyError(f"Missing LMDB key: {key}")
+        with Image.open(io.BytesIO(value)) as image:
+            if image.size != (IMAGE_SIZE, IMAGE_SIZE):
+                raise ValueError(f"Expected {IMAGE_SIZE}x{IMAGE_SIZE} for {key}, got {image.size}")
+            array = np.array(image.convert("L"), dtype=np.uint8, copy=True)
+        images.append(torch.from_numpy(array))
+    return images
 
 
 def _prepare_style_batch(images, device):
@@ -248,9 +264,7 @@ class LmdbStyleDataset(Dataset):
             f"{self.characters[self.sample_chars[index]]}"
             for index in indices
         ]
-        images = read_gray_images(
-            self._get_env(), keys, image_size=IMAGE_SIZE
-        )
+        images = _read_lmdb_images(self._get_env(), keys)
         return list(zip(images, (int(self.labels[index]) for index in indices)))
 
 

@@ -2,13 +2,33 @@ import random
 import json
 import pickle
 import os
+import io
 from pathlib import Path
 
+import numpy as np
 import torch
+from PIL import Image
 from torch.utils.data import Dataset
 
 from parse_config import cfg
-from data_loader.lmdb_image import read_gray_images
+
+
+def _read_gray_images(env, keys, *, allow_missing=False):
+    with env.begin(write=False) as transaction:
+        values = [transaction.get(key.encode("utf-8")) for key in keys]
+    images = []
+    for key, value in zip(keys, values):
+        if value is None:
+            if allow_missing:
+                images.append(None)
+                continue
+            raise KeyError(f"Missing LMDB key: {key}")
+        with Image.open(io.BytesIO(value)) as image:
+            if image.size != (64, 64):
+                raise ValueError(f"Expected 64x64 for {key}, got {image.size}")
+            array = np.array(image.convert("L"), dtype=np.uint8, copy=True)
+        images.append(torch.from_numpy(array))
+    return images
 
 class ScriptDataset(Dataset):
     def __init__(self, training=True):
@@ -86,7 +106,7 @@ class ScriptDataset(Dataset):
             filtered.add(k)
 
         style_char = list(filtered)
-        gray_images = read_gray_images(
+        gray_images = _read_gray_images(
             self._get_env(),
             [key_str] + [f"{writer}_{c}" for c in style_char],
         )
@@ -207,7 +227,7 @@ class EvaluationGridDataset(Dataset):
         return self.env
 
     def _read_image(self, writer_id, character):
-        return read_gray_images(
+        return _read_gray_images(
             self._get_env(), [f"{writer_id}_{character}"], allow_missing=True
         )[0]
 
@@ -225,7 +245,7 @@ class EvaluationGridDataset(Dataset):
             for candidate in self.style_orders[writer_id]
             if candidate != character
         ][: self.num_sample]
-        gray_images = read_gray_images(
+        gray_images = _read_gray_images(
             self._get_env(),
             [f"{writer_id}_{style_character}" for style_character in style_characters],
         )
